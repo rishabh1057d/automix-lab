@@ -1,20 +1,26 @@
 # AutoMix Lab
 
-AutoMix Lab is a local, offline workbench for making a musical transition between recordings you are allowed to use. Put 2–6 tracks in a fixed order, then the engine analyzes each adjacent pair, chooses an exit cue for Song 1 and an entry cue for Song 2, renders the handoff, and saves an inspectable plan beside the WAV.
+AutoMix Lab turns a queue of local audio files into one continuous mix. It listens for where one track can exit and where the next track should enter, then renders a handoff using the available beat, energy, and vocal cues.
 
-It is a **transition engine**, not a recommendation engine or streaming player. The goal is not to guess what song comes next; it is to make the songs the listener supplied connect more naturally.
+- **Hear each handoff.** Jump straight to a transition in the browser and see where the tracks overlap.
+- **Inspect the decisions.** View the cue points, timing, and effects. Set the incoming verse time yourself if needed.
+- **Export the result.** Download the full mix, a WAV clip for each transition, or the mix plan as JSON.
+
+For example, when the next song has a long instrumental intro, the engine can cue it closer to the first sustained vocal phrase so the handoff leads into the verse. Add tracks in the order you want them to play. Processing happens locally.
 
 ## Start the app
 
-Install Docker Desktop, open a terminal in this directory, and run:
+Install Docker Desktop, then run these commands in a terminal.
 
 ```sh
+git clone https://github.com/rishabh1057d/automix-lab.git
+cd automix-lab
 docker compose up --build
 ```
 
 Open [http://127.0.0.1:8765](http://127.0.0.1:8765).
 
-The first analysis downloads pinned Beat This! and UMX-HQ weights into local `data/`. Docker provides Python and every dependency, so no host Python installation is needed. Stop the server without removing saved work:
+The first analysis needs internet access to download the Beat This! and UMX-HQ model weights. The app keeps those models and your audio under local `data/`. Docker provides Python and the dependencies. To stop the server and keep saved work, run:
 
 ```sh
 docker compose stop
