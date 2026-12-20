@@ -13,14 +13,17 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-from transition_effects import limit_effect_peak, local_pulse, progressive_reverb, render_rhythm_loop
+from transition_effects import limit_effect_peak, local_pulse, progressive_reverb, render_rhythm_loop, smoothstep
 
 SR = 44100
 VERSION = "analysis-8-vocal-entry-45s"
 VOCAL_ACTIVE = .35
 MAX_DISCARDED_MUSIC_SECONDS = 12.0
-MIN_AUTOMIX_OVERLAP_SECONDS = 12.0
-INCOMING_VOCAL_TARGET = .50
+MIN_AUTOMIX_OVERLAP_SECONDS = 5.5
+
+
+def _effect_ramp(seconds):
+    return min(seconds * .25, max(1.5, min(3., seconds * .2)))
 
 
 def decode(path: Path) -> np.ndarray:
@@ -245,72 +248,201 @@ def _model_pair_covered(a: dict, b: dict, start: float, cue: float, duration: fl
 
 
 def _safe_outro_exit(a: dict, end: float) -> bool:
-    if end > a["content_end"] or _audible_seconds(a.get("energy", []), end, a["content_end"]) > MAX_DISCARDED_MUSIC_SECONDS:
+    """A cut must leave no unmeasured tail, final word or quiet trailing syllable."""
+    if end >= a["content_end"]:
+        return end == a["content_end"]
+    if _audible_seconds(a.get("energy", []), end, a["content_end"]) > MAX_DISCARDED_MUSIC_SECONDS:
         return False
-    if _model_vocals(a):
-        times = np.arange(end, a["content_end"], .25)
-        if not _covered(a, times).all():
-            return False
-        active = (_activity(a, times) >= VOCAL_ACTIVE).astype(int)
-        return not ((len(active) and active[0]) or
-                    (len(active) >= 4 and np.any(np.convolve(active, np.ones(4, dtype=int), mode="valid") == 4)))
-    return True
+    if not _model_vocals(a):
+        return False
+    bins = np.arange(math.floor(end * 4), math.ceil(a["content_end"] * 4)) / 4
+    if not _covered(a, bins).all() or np.any(_activity(a, bins) >= VOCAL_ACTIVE):
+        return False
+    # Protect quiet trailing consonants connected to a detected word, without
+    # treating every low-confidence instrumental frame as a new lyric.
+    previous = _activity(a, bins[0] - np.arange(1, 5) / 4)
+    return not (np.any(previous >= VOCAL_ACTIVE) and _activity(a, bins[:1])[0] >= .18)
 
 
-def _first_vocal_phrase(analysis: dict) -> float | None:
-    if not _model_vocals(analysis):
-        return None
-    limit = min(45.0, analysis["duration"])
-    times = np.arange(0, limit, .25)
-    if not _covered(analysis, times).all():
-        return None
-    strength = _activity(analysis, times)
-    active = np.flatnonzero(strength >= VOCAL_ACTIVE)
-    if not len(active):
-        return None
-    groups = np.split(active, np.flatnonzero(np.diff(active) > 3) + 1)
-    for group in groups:
-        if len(group) < 12:
+def _vocal_section(b: dict) -> tuple[float | None, float, str]:
+    """Return the intended onset, earliest safe pre-roll and evidence for the decision."""
+    times = np.arange(0, min(45., b["duration"]), .25)
+    if not _model_vocals(b) or not _covered(b, times).all():
+        return None, 0., "Vocal coverage is incomplete. Use the musical opening."
+    voice = _activity(b, times)
+    active = np.flatnonzero(voice >= VOCAL_ACTIVE)
+    # Two seconds without voice separates sections. Breaths within a verse do not.
+    groups = np.split(active, np.flatnonzero(np.diff(active) >= 9) + 1)
+    # A few weak hits in an instrumental can resemble a vocal. Preserve short
+    # phrases only when the model has strong evidence for at least one syllable.
+    groups = [g for g in groups if len(g) >= 8 or (len(g) >= 3 and voice[g].max() >= .65)]
+    if not groups:
+        return None, 0., "No clear sung line in the opening. Use beat and energy evidence."
+    energy = np.asarray(b["energy"])
+    first = groups[0]
+
+    def onset(group):
+        start = int(group[0])
+        while start > max(0, group[0] - 4) and voice[start - 1] >= .18:
+            start -= 1
+        return start / 4
+
+    def evidence(group):
+        start = int(group[0])
+        density = np.count_nonzero(group < start + 32) / 32
+        level = float(np.median(energy[start:start + 32]))
+        return density, level
+
+    density, level = evidence(first)
+    # Only an isolated opening fragment is eligible. Never seek past a continuous verse.
+    if first[0] <= 16 and first[-1] - first[0] < 36:
+        for group in groups[1:]:
+            if group[0] - first[-1] > 80:
+                break
+            continuity, strength = evidence(group)
+            if continuity >= .6 and (strength >= 1.25 * max(1e-5, level) or
+                                     (continuity >= density + .35 and strength >= level)):
+                return (onset(group), (int(first[-1]) + 1) / 4,
+                        "An isolated opening vocal gives way to a break and a stronger sustained section.")
+            if len(group) >= 8:
+                break
+    return onset(first), 0., "Keep the first sung line. No clear break into a stronger section."
+
+
+def _vocal_entry_timing(vocal_entry: float, cue: float, overlap: float, rate: float, target: float):
+    lead = (vocal_entry - cue) / rate
+    delay = max(0., target * overlap - lead)
+    return delay, delay + lead
+
+
+def _profile(a, b, vocal, ratio, reliable):
+    """Use local intensity and the final phrase, independently of the stretch tier."""
+    end = a["content_end"]
+    times = np.arange(max(0, end - 8), end, .25)
+    voice = _model_vocals(a) and _covered(a, times).all() and np.any(_activity(a, times) >= VOCAL_ACTIVE)
+    incoming = vocal if vocal is not None else b["audible_start"]
+    outgoing_pulse = local_pulse(a, end - 12, end)
+    incoming_pulse = local_pulse(b, max(0., incoming - 4), incoming + 8)
+    if outgoing_pulse and incoming_pulse:
+        relative = incoming_pulse / outgoing_pulse
+        ratio = min((relative / 2, relative, 2 * relative), key=lambda value: abs(value - 1))
+    i, j = round(end * 4), round(incoming * 4)
+    tail = np.asarray(a["energy"][max(0, i - 16):max(i, 1)])
+    head = np.asarray(b["energy"][j:j + 16])
+    level = float(np.median(head)) / max(.0001, float(np.median(tail))) if len(head) and len(tail) else 1.
+    if not reliable:
+        return ("vocal-handoff" if vocal is not None else "smooth-blend", 8.,
+                "Uncertain beat evidence favors a conservative fade.")
+    if vocal is not None and incoming < 3:
+        return "vocal-handoff", 7., "A singer enters immediately. Preserve the first syllable."
+    if a.get("mix_out_candidates") and (not voice or vocal is None or
+                                        not np.any(_activity(a, times[-12:]) >= VOCAL_ACTIVE)):
+        return "smooth-blend", 14., "A sustained outro drop leaves space for a longer blend."
+    if ratio < .9 or level > 1.65:
+        return "energy-bridge", 11., "The incoming pulse or level rises sharply. Introduce its rhythm gradually."
+    if vocal is not None and voice:
+        return "vocal-handoff", 7., "Leave room for the last phrase and bring in the new line late."
+    return "smooth-blend", 10., "Blend the outgoing music into the new opening over a measured phrase."
+
+
+def _exit_windows(a, duration, grid):
+    """Consider the intact ending and safe, measured alternatives near a late energy drop."""
+    end = a["content_end"]
+    full = max(0., end - duration)
+    yield full, None
+    anchors = a.get("mix_out_candidates", [])
+    for start in reversed(a.get("downbeats", []) if grid else []):
+        cut = start + duration
+        if cut < end - 32:
+            break
+        if cut >= end or start < a["audible_start"]:
             continue
-        if max(np.count_nonzero((group >= t) & (group < t + 20)) for t in group) < 12:
+        anchor = next((p for p in anchors if p["time"] - .5 <= cut and start <= p["time"] + 4), None)
+        if (anchor or cut >= end - 2.5) and _safe_outro_exit(a, cut):
+            yield start, anchor
+
+
+def _entries(b, vocal, floor, duration, rate, strategy, grid):
+    """Enumerate measured entries plus exact unquantized alternatives where needed."""
+    beats = b.get("downbeats", []) if grid else []
+    if vocal is None:
+        start = b["audible_start"]
+        last = min(start + 12, b["content_end"] - duration * rate - 3)
+        for cue in sorted({start, *(t for t in beats if start <= t <= last)}):
+            yield cue, 0., None, 0.
+        return
+    preferred = {"vocal-handoff": .72, "energy-bridge": .68, "smooth-blend": .5}[strategy]
+    for target in sorted({.45, preferred, .6, .8}):
+        ideal = max(floor, vocal - target * duration * rate)
+        cues = [t for t in beats if floor <= t <= vocal and abs(t - ideal) <= .5]
+        for cue in {ideal, *cues}:
+            delay, arrival = _vocal_entry_timing(vocal, cue, duration, rate, target)
+            if arrival <= .8 * duration + 1e-6:
+                yield cue, delay, arrival, abs(arrival / duration - preferred)
+
+
+def _choose_window(a, b, vocal, floor, tier, rate, strategy, preferred):
+    """Jointly rank time windows at 4 Hz. No audio rendering in this search."""
+    grid = tier != "safe-crossfade"
+    durations = {preferred}
+    if grid:
+        durations.update([5.5, 6., 8., 10., 12., 14., 16.])
+        durations.update(round(beats * 60 / a["bpm"], 4) for beats in range(8, 49, 4))
+    max_length = min(16., max(1 / SR, a["content_end"] - a["audible_start"]))
+    best = None
+    for length in sorted(durations):
+        if not MIN_AUTOMIX_OVERLAP_SECONDS <= length <= 16:
             continue
-        onset = int(group[0])
-        while onset and onset - group[0] >= -4 and strength[onset - 1] >= .18:
-            onset -= 1
-        return onset / 4
-    return None
-
-
-def _vocal_entry_timing(vocal_entry: float, cue: float, overlap: float, rate: float) -> tuple[float, float]:
-    delay = max(0.0, INCOMING_VOCAL_TARGET * overlap - (vocal_entry - cue) / rate)
-    return delay, delay + (vocal_entry - cue) / rate
-
-
-def _vocal_cue_pairs(a: dict, b: dict, starts: list, vocal: float, overlap: float, rate: float):
-    target = max(0.0, vocal - INCOMING_VOCAL_TARGET * overlap * rate)
-    cues = [t for t in b.get("downbeats", []) if t <= vocal and abs(t - target) <= .5]
-    fallback = (max(starts), min(cues, key=lambda t: abs(t - target)) if cues else target)
-    ranked = []
-    for start in starts:
-        if start < fallback[0]:
-            # Check every activity bin intersecting the newly discarded interval.
-            cut, previous_cut = start + overlap, fallback[0] + overlap
-            bins = np.arange(math.floor(cut * 4), math.ceil(previous_cut * 4)) / 4
-            if not (_model_vocals(a) and _covered(a, bins).all() and _covered(a, np.array([cut, previous_cut])).all()
-                    and np.all(_activity(a, bins) < VOCAL_ACTIVE)):
-                continue
-        for cue in cues:
-            delay, arrival = _vocal_entry_timing(vocal, cue, overlap, rate)
-            if not _model_pair_covered(a, b, start, cue, overlap, rate, delay):
-                continue
-            first_line = start + np.arange(arrival, min(overlap, arrival + 1.5), .25)
-            obstruction = np.count_nonzero(_activity(a, first_line) >= VOCAL_ACTIVE)
-            ranked.append((obstruction, _clash(a, b, start, cue, overlap, rate, delay),
-                           abs(cue - target), -start, cue))
-    if ranked:
-        _, _, _, negative_start, cue = min(ranked)
-        return -negative_start, cue
-    return fallback
+        duration = min(length, max_length)
+        entries = list(_entries(b, vocal, floor, duration, rate, strategy, grid))
+        for start, anchor in _exit_windows(a, duration, grid):
+            aligned_out = grid and any(abs(t - start) <= .125 for t in a["downbeats"])
+            end = start + duration
+            out_penalty = .13 * abs(duration - preferred)
+            if anchor:
+                out_penalty += .06 * abs(end - anchor["time"]) - 2.5
+            else:
+                out_penalty += .14 * max(0., a["content_end"] - end)
+            for cue, delay, arrival, deviation in entries:
+                aligned = aligned_out and any(abs(t - cue) <= .125 for t in b["downbeats"])
+                speed = rate if aligned else 1.
+                if not aligned and rate != 1 and arrival is not None:
+                    # Recompute at the actual speed, including any silent pre-roll.
+                    delay, arrival = _vocal_entry_timing(vocal, cue, duration, speed, arrival / duration)
+                    if arrival > .8 * duration + 1e-6:
+                        continue
+                limit = b["content_end"] if vocal is None else b["duration"]
+                if cue + (duration - delay) * speed > limit + 1e-6:
+                    continue
+                score = out_penalty + deviation * 2.5 - .38 * aligned
+                if best and score > best[0] and vocal is not None:
+                    continue
+                clash = _clash(a, b, start, cue, duration, speed, delay)
+                if _model_pair_covered(a, b, start, cue, duration, speed, delay):
+                    score += 2 * clash
+                    if arrival is not None:
+                        line = start + np.arange(arrival, min(duration, arrival + 1.5), .25)
+                        score += .95 * float(np.mean(_activity(a, line) >= VOCAL_ACTIVE))
+                if arrival is None:
+                    at = round(cue * 4)
+                    energy = b["energy"]
+                    before = float(np.mean(energy[max(0, at - 8):max(1, at)]))
+                    after = float(np.mean(energy[at:at + 8]))
+                    score += .02 * (cue - b["audible_start"]) - .6 * (after - before) / max(after, before, 1e-6)
+                if best is None or score < best[0]:
+                    best = score, start, duration, cue, delay, arrival, speed, aligned, anchor
+    if best is None:
+        # A short file or a manual cue at the very end can exhaust the incoming audio.
+        cue = b["audible_start"]
+        remaining = b["content_end"] - cue if vocal is None else 2 * (b["duration"] - vocal)
+        duration = min(max_length, preferred, max(1 / SR, remaining))
+        if vocal is not None:
+            cue = max(floor, vocal - .5 * duration)
+            delay, arrival = _vocal_entry_timing(vocal, cue, duration, 1., .5)
+        else:
+            delay, arrival = 0., None
+        return a["content_end"] - duration, duration, cue, delay, arrival, 1., False, None
+    return best[1:]
 
 
 def plan_transition(a: dict, b: dict, mode: str = "automix", vocal_entry_override: float | None = None) -> dict:
@@ -321,7 +453,10 @@ def plan_transition(a: dict, b: dict, mode: str = "automix", vocal_entry_overrid
     ratios = [bpm_a / (bpm_b * factor) for factor in (.5, 1, 2)] if bpm_a and bpm_b else [1.0]
     ratio = min(ratios, key=lambda value: abs(value - 1))
     reasons = []
-    vocal_entry = None if plain else (vocal_entry_override if vocal_entry_override is not None else _first_vocal_phrase(b))
+    floor, vocal_reason = 0., "Use the listener's timestamp."
+    vocal_entry = None if plain else vocal_entry_override
+    if not plain and vocal_entry is None:
+        vocal_entry, floor, vocal_reason = _vocal_section(b)
     entry_source = "manual" if vocal_entry_override is not None and not plain else "automatic" if vocal_entry is not None else "fallback"
     has_structural_cues = bool(a.get("downbeats") and b.get("downbeats"))
     if plain:
@@ -337,116 +472,42 @@ def plan_transition(a: dict, b: dict, mode: str = "automix", vocal_entry_overrid
         tier, rate = "dj-assisted", 1.0
         reasons.append("Tempo distance or beat confidence prevents stretching; structural cues and EQ remain available.")
     if not plain:
-        reasons.append("Song 1 fades under a 5 kHz-to-250 Hz low-pass; Song 2 rises from 25% through a 650 Hz low-pass opening to full tone and a short room effect.")
+        reasons.append("Song 1 fades under a 5 kHz-to-250 Hz low-pass; Song 2 rises no earlier than 25% through a 650 Hz low-pass opening to full tone and a short room effect.")
     for item in (a, b):
         if item.get("beat_warning"):
             reasons.append(item["beat_warning"])
         if item.get("vocal_warning"):
             reasons.append(item["vocal_warning"])
-    outros = [] if plain else a.get("mix_out_candidates", [])
-    outro = next(iter(outros), None)
-    overlap = (6.0 if plain else float(np.clip(
-        (16 if outro else 8) * 60 / bpm_a if tier != "safe-crossfade" else MIN_AUTOMIX_OVERLAP_SECONDS,
-        MIN_AUTOMIX_OVERLAP_SECONDS, 16)))
-    end = a["duration"] if plain else (outro["time"] if outro else a["content_end"])
-    cue = 0.0 if plain else b["audible_start"]
-    if outro and tier == "safe-crossfade":
-        outro = next((candidate for candidate in outros
-                      if _safe_outro_exit(a, candidate["time"] + overlap)), None)
-        end = outro["time"] + overlap if outro else a["content_end"]
-    if tier in ("beatmatched", "dj-assisted"):
-        incoming = [t for t in b.get("downbeats", [])
-                    if b["audible_start"] <= t <= min(b["audible_start"] + 12,
-                                                       b["duration"] - overlap * rate - 3)] or [cue]
-        curve = np.asarray(b.get("energy", [0.0]))
-        def entry_score(t):
-            at = min(len(curve) - 1, round(t * 4))
-            before = float(curve[max(0, at - 8):max(1, at)].mean())
-            after = float(curve[at:min(len(curve), at + 8)].mean())
-            rise = (after - before) / (max(after, before) + 1e-8)
-            voice = float(_activity(b, np.arange(t, t + overlap, .25)).mean())
-            return rise * .6 - voice * .35 - (t - b["audible_start"]) * .015
-        starts = []
-        for candidate in outros:
-            anchor = candidate["time"]
-            starts = [t for t in a.get("downbeats", []) if anchor - .5 <= t + overlap <= anchor + 4
-                      and t >= overlap and _safe_outro_exit(a, t + overlap)]
-            if not starts:
-                starts = [t for t in a.get("downbeats", []) if anchor - overlap / 2 <= t <= anchor + 4
-                          and _safe_outro_exit(a, t + overlap)]
-            if starts:
-                outro = candidate
-                break
-        if not starts:
-            outro, overlap, end = None, float(np.clip(8 * 60 / bpm_a, MIN_AUTOMIX_OVERLAP_SECONDS, 16)), a["content_end"]
-            starts = [t for t in a.get("downbeats", []) if end - 16 <= t + overlap <= end
-                      and t >= overlap and _safe_outro_exit(a, t + overlap)]
-        starts = starts or [end - overlap]
-        pairs = [(start, cue) for start in starts for cue in incoming]
-        covered_pairs = [pair for pair in pairs
-                         if _model_pair_covered(a, b, pair[0], pair[1], overlap, rate)]
-        if vocal_entry is not None:
-            start, cue = _vocal_cue_pairs(a, b, starts, vocal_entry, overlap, rate)
-            reasons.append("Candidate cue pairs balance outgoing vocal activity with the incoming sustained phrase.")
-        elif covered_pairs:
-            start, cue = min(covered_pairs,
-                             key=lambda pair: (_clash(a, b, pair[0], pair[1], overlap, rate),
-                                               -entry_score(pair[1]), -pair[0]))
-            reasons.append("Measured downbeat pair selected to minimize model-detected vocal collision.")
-        else:
-            start, cue = max(starts), max(incoming, key=entry_score)
-            reasons.append("Incoming downbeat selected by energy rise, vocal estimate, and ≤12-second intro budget.")
+    if plain:
+        strategy, timing_reason, vocal_reason = "plain", "Equal-power comparison.", ""
+        overlap = min(6., min(a["duration"], b["duration"]) / 3)
+        end, cue, delay, entry_at, outro = a["duration"], 0., 0., None, None
+        start = end - overlap
+    else:
+        strategy, preferred, timing_reason = _profile(a, b, vocal_entry, ratio, tier != "safe-crossfade")
+        # Convert lists once for the small 4 Hz candidate search. Keep cached records JSON-safe.
+        def curves(track):
+            return dict(track, energy=np.asarray(track["energy"]), vocal=np.asarray(track["vocal"]))
+
+        start, overlap, cue, delay, entry_at, rate, aligned, outro = _choose_window(
+            curves(a), curves(b), vocal_entry, floor, tier, rate, strategy, preferred)
         end = start + overlap
-        if start in a.get("downbeats", []):
-            reasons.append("Outgoing overlap begins on a measured downbeat near the audible ending.")
-    if outro:
-        reasons.append("Sustained late-song energy drop; overlap carries the outro until the remaining tail is safe to skip.")
-    if vocal_entry is not None:
-        target_cue = max(0.0, vocal_entry - INCOMING_VOCAL_TARGET * overlap * rate)
-        measured = [t for t in b.get("downbeats", []) if t <= vocal_entry and abs(t - target_cue) <= .5]
-        cue = cue if cue in measured else min(measured, key=lambda t: abs(t - target_cue)) if measured else target_cue
-        reasons.append(f"{entry_source.capitalize()} sustained vocal phrase at {vocal_entry:.1f}s is placed near the midpoint of the handoff.")
-    elif not plain:
-        reasons.append("No sustained vocal phrase detected in first 45 seconds; using a conservative entry.")
-    outgoing_span = end if plain else max(1 / SR, end - a["audible_start"])
-    incoming_end = b["duration"] if plain else b["content_end"]
-    available = min(outgoing_span, max(1 / SR, (incoming_end - cue) / max(rate, 1e-6)))
-    overlap = min(overlap, available) if not plain else min(overlap, available / 3)
-    if not plain and overlap < MIN_AUTOMIX_OVERLAP_SECONDS:
-        reasons.append("Selected audio is shorter than twelve seconds; the longest physically possible handoff is used.")
-    start = end - overlap
-    if tier in ("beatmatched", "dj-assisted") and (
-            not any(abs(t - start) <= .125 for t in a.get("downbeats", [])) or
-            not any(abs(t - cue) <= .125 for t in b.get("downbeats", []))):
-        tier, rate = "safe-crossfade", 1.0
-        reasons.append("Selected cue pair lacks measured downbeats; tempo stretching and beat effects are disabled.")
-    if vocal_entry is not None:
-        target_cue = max(0.0, vocal_entry - INCOMING_VOCAL_TARGET * overlap * rate)
-        measured = [t for t in b.get("downbeats", []) if t <= vocal_entry and abs(t - target_cue) <= .5]
-        cue = cue if cue in measured else min(measured, key=lambda t: abs(t - target_cue)) if measured else target_cue
-        if tier in ("beatmatched", "dj-assisted") and not measured:
-            tier, rate = "safe-crossfade", 1.0
-            cue = max(0.0, vocal_entry - INCOMING_VOCAL_TARGET * overlap)
-            reasons.append("Vocal entry has no nearby measured downbeat; tempo stretching is disabled.")
-    delay, entry_at = _vocal_entry_timing(vocal_entry, cue, overlap, rate) if vocal_entry is not None else (0.0, None)
+        if not aligned:
+            tier = "safe-crossfade"
+            reasons[0] = "No reliable aligned grid at the selected cues. Preserve the original tempo."
+        if overlap < MIN_AUTOMIX_OVERLAP_SECONDS:
+            reasons.append("Selected audio is shorter than 5.5 seconds. Fit the available music.")
+        if outro:
+            reasons.append("The outro drops in energy and the remaining tail is safe to skip.")
+        if vocal_entry is not None:
+            reasons.append(f"Bring the selected line at {vocal_entry:.2f}s into the mix at {entry_at:.2f}s.")
     clash = _clash(a, b, start, cue, overlap, rate, delay)
-    coverage_delay = delay if vocal_entry is not None else None
-    vocal_evidence = ("model" if _model_pair_covered(a, b, start, cue, overlap, rate, coverage_delay) else
+    vocal_evidence = ("model" if _model_pair_covered(a, b, start, cue, overlap, rate, delay) else
                       "heuristic" if "heuristic" in (a.get("vocal_source", "") + b.get("vocal_source", "")).lower()
                       else "unavailable")
-    if not plain and tier != "safe-crossfade" and vocal_evidence == "model" and clash > .05:
-        reduced = max(MIN_AUTOMIX_OVERLAP_SECONDS, overlap / 2)
-        if (vocal_entry is None and reduced < overlap and (not outro or start + reduced >= outro["time"] - .5) and
-                _safe_outro_exit(a, start + reduced)):
-            alternative = _clash(a, b, start, cue, reduced, rate)
-            if alternative < clash:
-                overlap, end, clash = reduced, start + reduced, alternative
-                reasons.append("Shorter overlap reduces simultaneous model-detected vocals.")
-        if clash > .05:
-            reasons.append("Unavoidable model-detected vocal overlap; complementary vocal-band ducking applied.")
     vocal_duck_db = (min(6.0, 2.0 + 4.0 * clash)
                      if not plain and tier != "safe-crossfade" and vocal_evidence == "model" and clash > .05 else 0.0)
-    bass = overlap * .55
+    bass = overlap * (.64 if strategy == "energy-bridge" else .55)
     nearby = [(t - start) for t in a.get("downbeats", []) if overlap * .35 <= t - start <= overlap * .75]
     if nearby:
         measured = min(nearby, key=lambda t: abs(t - bass))
@@ -458,7 +519,9 @@ def plan_transition(a: dict, b: dict, mode: str = "automix", vocal_entry_overrid
                                   any(abs(t - start) <= .125 for t in a.get("downbeats", [])))) else 0.0
     if reverb_wet:
         reasons.append("A short stereo room tail carries the outgoing outro beneath the new track.")
-    return {"tier": tier, "outgoing_start": start, "outgoing_end": end, "incoming_cue": cue,
+    return {"strategy": strategy, "effect_ramp_seconds": _effect_ramp(overlap) if not plain else 0.,
+            "timing_reason": timing_reason, "vocal_selection_reason": vocal_reason,
+            "tier": tier, "outgoing_start": start, "outgoing_end": end, "incoming_cue": cue,
             "mix_out_type": outro["type"] if outro else ("full_track_end" if plain else "content_end"),
             "mix_out_anchor": outro["time"] if outro else end,
             "discarded_music_seconds": round(discarded_music, 2), "reverb_wet": reverb_wet,
@@ -538,9 +601,9 @@ def _handoff(a: dict, b: dict, plan: dict) -> dict:
     entry = max(.25 * overlap, plan["incoming_audible_at"])
     vocal = plan["incoming_vocal_at"]
     fallback = {"event": "fade", "reason": "No reliable arrival with room for a smooth handoff."}
-    if overlap < 4 or entry + .75 > .75 * overlap:
+    if overlap < 4 or (vocal is None and entry + .75 > .75 * overlap):
         return fallback
-    if vocal is not None and not (max(.25 * overlap + .75, entry - 1 / SR) <= vocal <= .75 * overlap):
+    if vocal is not None and not (max(.25 * overlap + .75, entry - 1 / SR) <= vocal <= .8 * overlap + 1 / SR):
         return fallback
 
     lo = cue + max(0, entry - delay) * rate
@@ -555,8 +618,12 @@ def _handoff(a: dict, b: dict, plan: dict) -> dict:
                  and _covered(b, cue + (relative - delay) * rate).all()
                  and np.any((_activity(a, first_line) >= VOCAL_ACTIVE)
                             & (_activity(b, cue + (relative - delay) * rate) >= VOCAL_ACTIVE)))
-        result = {"event": "vocal", "at_seconds": vocal, "reason": "Open the incoming track for the first sustained line.",
-                  "entry_progress_at_arrival": .8, "outgoing_vocal_duck_db": 3.0 if clash else 0.0}
+        # Let the outgoing line resolve before giving the new singer the whole midrange.
+        target = {"energy-bridge": .56, "vocal-handoff": .64}.get(plan.get("strategy"), .69)
+        if clash:
+            target -= .08
+        result = {"event": "vocal", "at_seconds": vocal, "reason": "Open the incoming track for the selected vocal line.",
+                  "entry_progress_at_arrival": target, "outgoing_vocal_duck_db": 3.0 if clash else 0.0}
         before = [t for t in valid if vocal - 1 <= t <= vocal]
         if regular and before:
             result["bass_anchor_seconds"] = max(before)
@@ -583,8 +650,30 @@ def _handoff(a: dict, b: dict, plan: dict) -> dict:
 
 
 def _vocal_focus(times: np.ndarray, arrival: float) -> np.ndarray:
-    return np.minimum(np.clip((times - arrival + .25) / .25, 0, 1),
-                      np.clip((arrival + 1.5 - times) / .5, 0, 1))
+    return np.minimum(smoothstep((times - arrival + .5) / .5),
+                      smoothstep((arrival + 1.75 - times) / .75))
+
+
+def _gain_envelope(plan: dict, seconds: float) -> dict:
+    """Use the same two smooth ramps for the rendered signal and inspector."""
+    strategy = plan.get("strategy")
+    hold = {"vocal-handoff": .15, "energy-bridge": .08}.get(strategy, 0.)
+    start = min(seconds, max(.25 * seconds, plan.get("incoming_audible_at", 0),
+                             plan.get("incoming_delay_seconds", 0)))
+    event = plan.get("handoff", {})
+    # With no anchored arrival, ease into the middle of the usable incoming audio.
+    arrival = start + .47 * (seconds - start)
+    progress = .46 if strategy == "energy-bridge" else .54
+    if "entry_progress_at_arrival" in event:
+        arrival = event["at_seconds"]
+        progress = event["entry_progress_at_arrival"]
+        # A singer at sample zero leaves no lead-in. Keep the first syllable with
+        # a short de-click, then finish opening the filter over the rest of the mix.
+        if arrival - start < .35:
+            arrival = max(start + .025, arrival)
+            progress = min(progress, .5)
+    return {"entry_seconds": start, "arrival_seconds": min(seconds, arrival),
+            "arrival_progress": progress if arrival < seconds else 1., "outgoing_hold": hold}
 
 
 def blend_audio(outgoing: np.ndarray, incoming: np.ndarray, plan: dict, *, return_decks=False):
@@ -592,26 +681,37 @@ def blend_audio(outgoing: np.ndarray, incoming: np.ndarray, plan: dict, *, retur
     outgoing, incoming = outgoing[:n], incoming[:n]
     x = np.linspace(0, 1, n, dtype=np.float32)[:, None]
     handoff = plan.get("handoff", {})
+    exit_progress = x
     if plan["tier"] != "plain-crossfade":
-        # ponytail: 150 ms ramps avoid hard timbre jumps; add an adjustable curve only if listening tests need it.
         seconds = plan.get("overlap_seconds", n / SR)
-        out_wet = np.clip(x * seconds / .15, 0, 1)
-        entry = np.clip((x - .25) / .75, 0, 1)
-        outgoing = outgoing * (1 - out_wet) + _filter_sweep(outgoing, [5000, 2000, 700, 250], "lowpass") * out_wet
-        entry_sample = min(n - 1, round(n * .25))
-        if "entry_progress_at_arrival" in handoff:
-            arrival = (handoff["at_seconds"] / seconds - .25) / .75
-            entry = np.interp(entry[:, 0], [0, arrival, 1],
-                              [0, max(arrival, handoff["entry_progress_at_arrival"]), 1]).astype(np.float32)[:, None]
-        sweep = entry[entry_sample:, 0] if "entry_progress_at_arrival" in handoff else None
-        filtered = _filter_sweep(incoming[entry_sample:], [650, 1800, 5500, 18000], "lowpass", sweep)
+        ramp = plan.get("effect_ramp_seconds", _effect_ramp(seconds))
+        envelope = plan["gain_envelope"] = _gain_envelope(plan, seconds)
+        available = envelope["entry_seconds"]
+        arrival, target = envelope["arrival_seconds"], envelope["arrival_progress"]
+        hold = envelope["outgoing_hold"]
+        exit_progress = smoothstep((x - hold) / (1 - hold))
+        out_wet = smoothstep(x * seconds / ramp)
+        sweep = exit_progress[:, 0] if hold else x[:, 0]
+        if plan.get("strategy") == "vocal-handoff":
+            # Close the vocal band later so the last words retain consonants.
+            sweep = sweep ** 2
+        outgoing = outgoing * (1 - out_wet) + _filter_sweep(outgoing, [5000, 2000, 700, 250], "lowpass", sweep) * out_wet
+        entry = target * smoothstep((x * seconds - available) / max(1 / SR, arrival - available))
+        entry += (1 - target) * smoothstep((x * seconds - arrival) / max(1 / SR, seconds - arrival))
+        entry_sample = min(n, round(n * available / seconds))
+        tone = entry[entry_sample:]
+        if handoff.get("event") == "vocal" and arrival - available < .35:
+            # A consonant right at the cue needs the upper midrange before full level.
+            tone = tone * (1.8 - .8 * tone)
         incoming = incoming.copy()
         incoming[:entry_sample] = 0
-        incoming[entry_sample:] = filtered * (1 - entry[entry_sample:]) + incoming[entry_sample:] * entry[entry_sample:]
+        if entry_sample < n:
+            filtered = _filter_sweep(incoming[entry_sample:], [650, 1800, 5500, 18000], "lowpass", tone[:, 0])
+            incoming[entry_sample:] = filtered * (1 - tone) + incoming[entry_sample:] * tone
         if plan.get("incoming_reverb_wet", 0):
             vocal_at = plan.get("incoming_vocal_at")
             clear_at = max(0.0, vocal_at - .25) if vocal_at is not None else seconds * .5
-            incoming += _reverb_send(incoming, plan["incoming_reverb_wet"], clear_at)[:n]
+            incoming += _reverb_send(incoming, plan["incoming_reverb_wet"], clear_at, ramp, available)[:n]
     if plan["tier"] in ("beatmatched", "dj-assisted") and not plan.get("bass_crossover_hz"):
         low = signal.butter(2, 200, fs=SR, output="sos")
         a_low = signal.sosfilt(low, outgoing, axis=0).astype(np.float32)
@@ -635,12 +735,11 @@ def blend_audio(outgoing: np.ndarray, incoming: np.ndarray, plan: dict, *, retur
             b_mid = signal.sosfilt(middle, incoming, axis=0).astype(np.float32)
             incoming -= b_mid * (depth * np.sin(np.pi * x) * (1 - x) * (1 - focus))
     incoming_gain = np.sin(entry * np.pi / 2) ** .8 if plan["tier"] != "plain-crossfade" else np.sin(x * np.pi / 2)
-    outgoing_gain = np.cos(x * np.pi / 2)
+    outgoing_gain = np.cos(exit_progress * np.pi / 2)
     if plan["tier"] != "plain-crossfade" and plan.get("bass_crossover_hz"):
         low = signal.butter(2, plan["bass_crossover_hz"], fs=SR, output="sos")
         a_low = signal.sosfiltfilt(low, outgoing, axis=0, padlen=min(12, n - 1)).astype(np.float32)
         b_low = signal.sosfiltfilt(low, incoming, axis=0, padlen=min(12, n - 1)).astype(np.float32)
-        available = max(.25 * seconds, plan.get("incoming_audible_at", plan.get("incoming_delay_seconds", 0)))
         anchor = handoff.get("bass_anchor_seconds")
         if anchor is not None:
             probe = b_low[max(0, round((anchor - .15) * SR)):round((anchor + .15) * SR)]
@@ -651,11 +750,12 @@ def blend_audio(outgoing: np.ndarray, incoming: np.ndarray, plan: dict, *, retur
                     handoff.clear()
                     handoff.update(event="fade", reason="Incoming bass is too weak or late for a beat-led exchange.")
         center = max(anchor if anchor is not None else plan["bass_handoff_seconds"], available + .05 * seconds)
-        end = min(seconds, center + .1 * seconds)
-        start = min(end - 1 / SR, max(available, center - .1 * seconds))
-        bass = np.clip((x * seconds - start) / max(1 / SR, end - start), 0, 1)
+        radius = seconds * (.15 if plan.get("strategy") == "energy-bridge" else .1)
+        end = min(seconds, center + radius)
+        start = max(0., min(end - 1 / SR, max(available, center - radius)))
+        bass = smoothstep((x * seconds - start) / max(1 / SR, end - start))
         plan.update(bass_handoff_start_seconds=start, bass_handoff_end_seconds=end)
-        body = np.clip(x * seconds / .08, 0, 1) * np.clip((1 - x) * seconds / .5, 0, 1)
+        body = out_wet * smoothstep((1 - x) * seconds / ramp)
         a_body = a_low + body * (1.6 * np.tanh(1.8 * a_low) / 1.8 - a_low)
         b_body = b_low + body * (1.6 * np.tanh(1.8 * b_low) / 1.8 - b_low)
         outgoing = (outgoing - a_low) * outgoing_gain + a_body * np.cos(bass * np.pi / 2)
@@ -708,17 +808,22 @@ def _reverb_ir() -> np.ndarray:
     return np.pad(noise, ((round(.03 * SR), 0), (0, 0)))
 
 
-def _reverb_send(outgoing: np.ndarray, wet: float, clear_at: float | None = None) -> np.ndarray:
+def _reverb_send(outgoing: np.ndarray, wet: float, clear_at: float | None = None,
+                 ramp_seconds: float = 1.5, start_seconds: float = 0.) -> np.ndarray:
     """Put a quiet room under the handoff, clearing it before incoming vocals."""
     length = len(outgoing)
-    n = min(length, round(length * .55))
-    source = outgoing[:n].copy()
-    source *= np.clip(np.arange(n, dtype=np.float32)[:, None] / max(1, .15 * SR), 0, 1)
-    rendered = signal.fftconvolve(source, _reverb_ir(), mode="full", axes=0).astype(np.float32)
     result = np.zeros((length + len(_reverb_ir()) - 1, 2), np.float32)
-    result[:len(rendered)] = rendered * wet
+    start = round(start_seconds * SR)
     stop = min(length, round((clear_at if clear_at is not None else length / SR) * SR))
-    fade = min(round(.35 * SR), stop)
+    if stop <= start:
+        return result
+    source = outgoing[start:min(stop, round(length * .55))]
+    if not len(source):
+        return result
+    send = source * smoothstep(np.arange(len(source), dtype=np.float32)[:, None] / max(1, ramp_seconds * SR))
+    rendered = signal.fftconvolve(send, _reverb_ir(), mode="full", axes=0).astype(np.float32)
+    result[start:start + len(rendered)] = rendered * wet
+    fade = min(round(.35 * SR), stop - start)
     if fade:
         result[stop - fade:stop] *= np.linspace(1, 0, fade, dtype=np.float32)[:, None]
     result[stop:] = 0
@@ -760,22 +865,43 @@ def render_mix(tracks: list[dict], mode: str, output_dir: Path, cache_dir: Path,
             plan["mix_out_type"] = "content_end"
             plan["reasons"].append("Audible ending precedes available audio; fading the remaining samples conservatively.")
         end = max(1, min(len(current), end))
-        n = min(n, max(1, end // 2))
-        start = end - n
+        # Plain retains its previous duration policy. Reserve a little music on
+        # short middle tracks for their next transition, even after a late cue.
+        if mode == "plain":
+            n = min(n, max(1, end // 2))
+        else:
+            n = max(1, min(n, end))
+            if i + 2 < len(tracks):
+                remaining = analyses[i + 1]["content_end"] - plan["incoming_cue"]
+                budget = remaining / plan["incoming_playback_rate"] + plan["incoming_delay_seconds"]
+                n = min(n, max(1, round(budget * SR / 2)))
+            if n < round(plan["overlap_seconds"] * SR):
+                plan.update(tier="safe-crossfade", incoming_playback_rate=1., bass_handoff_seconds=.55 * n / SR)
+                if plan["vocal_entry"] is not None:
+                    fraction = plan["incoming_vocal_at"] / plan["overlap_seconds"]
+                    plan["incoming_cue"] = max(plan["incoming_cue"], plan["vocal_entry"] - fraction * n / SR)
+                plan["reasons"].append("The remaining audio in this queue limits the overlap.")
         incoming_full = decode(Path(tracks[i + 1]["path"]))
         source_peak = max(source_peak, float(np.max(np.abs(incoming_full))))
+        # Even a manual timestamp within one sample of EOF must leave audio
+        # for both sides of a middle track.
+        reserve = int(i + 2 < len(tracks))
         cue_sample = round(plan["incoming_cue"] * SR)
+        if cue_sample >= len(incoming_full) - reserve:
+            cue_sample = len(incoming_full) - reserve - 1
+            plan["incoming_cue"] = cue_sample / SR
         incoming, mapping = stretch_intro(incoming_full[cue_sample:], plan["incoming_playback_rate"], n / SR)
         if plan["vocal_entry"] is not None:
             delay, vocal_at = _vocal_entry_timing(plan["vocal_entry"], plan["incoming_cue"], n / SR,
-                                                   plan["incoming_playback_rate"])
+                                                   plan["incoming_playback_rate"],
+                                                   plan["incoming_vocal_at"] / plan["overlap_seconds"])
             delay_samples = round(delay * SR)
             if delay_samples:
                 incoming = np.pad(incoming, ((delay_samples, 0), (0, 0)))
             mapping["output_resume"] += delay_samples / SR
             plan["incoming_delay_seconds"] = delay_samples / SR
-            plan["incoming_vocal_at"] = vocal_at
-        n = min(n, len(incoming))
+            plan["incoming_vocal_at"] = min(vocal_at, (n - 1) / SR)
+        n = min(n, len(incoming) - reserve)
         start = end - n
         plan["outgoing_start"] = source_offset + start / SR
         plan["outgoing_end"] = source_offset + end / SR
@@ -788,6 +914,7 @@ def render_mix(tracks: list[dict], mode: str, output_dir: Path, cache_dir: Path,
                     timeline_start=transition_start, timeline_end=transition_start + n / SR,
                     overlap_seconds=n / SR, **mapping)
         if mode == "automix":
+            plan["effect_ramp_seconds"] = _effect_ramp(n / SR)
             plan["handoff"] = _handoff(analyses[i], analyses[i + 1], plan)
         outgoing_deck, incoming_deck = blend_audio(current[start:end], incoming[:n], plan, return_decks=True)
         blended = outgoing_deck + incoming_deck
@@ -797,12 +924,14 @@ def render_mix(tracks: list[dict], mode: str, output_dir: Path, cache_dir: Path,
             blended += rhythm
             settings = plan["reverb"]
             progress = np.linspace(0, 1, n, dtype=np.float32)[:, None]
-            outgoing_send = current[start:end] * (1 - .65 * np.clip((progress - .65) / .35, 0, 1))
-            incoming_send = incoming[:n] * np.clip((progress - .25) / .35, 0, 1)
+            ramp = plan["effect_ramp_seconds"]
+            entry = plan["gain_envelope"]["entry_seconds"]
+            outgoing_send = current[start:end] * (1 - .65 * smoothstep((progress - .65) / .35))
+            incoming_send = incoming[:n] * smoothstep((progress * (n / SR) - entry) / ramp)
             wet = progressive_reverb(outgoing_send + incoming_send + rhythm, wet=settings["wet"],
                                      decay_start_seconds=settings["decay_start_seconds"],
                                      decay_end_seconds=settings["decay_end_seconds"],
-                                     tail_seconds=settings["tail_seconds"])
+                                     tail_seconds=settings["tail_seconds"], ramp_seconds=ramp)
             wet *= _reverb_vocal_gain(analyses[i + 1], plan, len(wet))[:, None]
             effect_beds.append((round(transition_start * SR), wet))
             plan["effects_end"] = plan["timeline_end"] + settings["tail_seconds"]
@@ -811,7 +940,7 @@ def render_mix(tracks: list[dict], mode: str, output_dir: Path, cache_dir: Path,
             plan["rhythm_loop"] = {"enabled": False, "reason": "Plain comparison uses no rhythm loop."}
         if plan["reverb_wet"]:
             clear_at = max(0.0, plan["incoming_vocal_at"] - .25) if plan["incoming_vocal_at"] is not None else n / SR
-            room = _reverb_send(current[start:end], plan["reverb_wet"], clear_at)
+            room = _reverb_send(current[start:end], plan["reverb_wet"], clear_at, plan["effect_ramp_seconds"])
             effect_beds.append((round(transition_start * SR), room))
         segments.extend((current[:start], blended))
         timeline += end / SR

@@ -6,7 +6,7 @@ AutoMix Lab turns a queue of local audio files into one continuous mix. It liste
 - **Inspect the decisions.** View the cue points, timing, and effects. Set the incoming verse time yourself if needed.
 - **Export the result.** Download the full mix, a WAV clip for each transition, or the mix plan as JSON.
 
-For example, when the next song has a long instrumental intro, the engine can cue it closer to the first sustained vocal phrase so the handoff leads into the verse. Add tracks in the order you want them to play. Processing happens locally.
+If the next song has a long instrumental intro, AutoMix can cue closer to the verse. If the outgoing singer is still finishing a line, it can delay the next voice or choose a shorter overlap. Add tracks in the order you want them to play. Processing happens locally.
 
 ## Start the app
 
@@ -55,7 +55,15 @@ There is one render worker and at most three pending jobs. That keeps the head/t
 
 ## How a transition is made
 
-For every adjacent pair, the engine follows this pipeline:
+AutoMix makes two decisions for every pair. **Strategy** describes how the handoff should sound. **Tier** describes what the measured beats allow, including whether the renderer can safely adjust tempo.
+
+| Strategy | When it helps | Preferred overlap | What to listen for |
+| --- | --- | --- | --- |
+| Smooth blend | The tracks have room to overlap | 10 s, or 14 s for a clear outro | A gradual exchange of bass and a longer shared rhythm when the beat grids agree |
+| Energy bridge | The next track is faster or louder | 11 s | A darker incoming tone that opens gradually and a later, wider bass exchange |
+| Vocal handoff | The singers would compete or the next voice starts immediately | 7 s | Song 1 holds its level a little longer and the next line gets room to enter |
+
+The inspector shows the chosen strategy above the decks and explains the timing below them. The cue marked **Start at** is a position in Song 2. **Overlap** is the time the transition occupies in the mix.
 
 ```mermaid
 flowchart TD
@@ -66,11 +74,9 @@ flowchart TD
   E --> P[Pair-aware cue planner]
   T --> P
   V --> P
-  P --> Q{Reliable beat pair<br/>and tempo correction <= 4%?}
-  Q -->|yes| DJ[Beatmatched or DJ-assisted plan]
-  Q -->|no| SAFE[Safe crossfade plan]
-  DJ --> R[Render handoff and save plan]
-  SAFE --> R
+  P --> Q[Choose strategy and preferred duration]
+  Q --> D[Compare exits, entries, lengths and beat alignment]
+  D --> R[Render the chosen handoff once and save its plan]
 ```
 
 ### 1. Decode consistently
@@ -90,51 +96,58 @@ Outside a transition and its six-second reverb tail, the output uses the origina
 | Outro candidates | Final energy drop that does not recover to a strong section | Finds a plausible early exit |
 | Beat grid | Beat This! small0: beats, downbeats, BPM, confidence | Alignment and limited tempo correction |
 | Vocal activity | UMX-HQ source separation in the first 45 seconds and last 30 seconds, in overlapping chunks | Finds the incoming sustained phrase and protects late singing |
-| Heuristic fallback | Voice-band spectral activity | Cue ranking only when model inference is unavailable |
+| Heuristic fallback | Voice-band spectral activity | Labels a rough vocal overlap estimate when the model is unavailable |
 
 The model is intentionally conservative: an unscanned middle section is **unknown**, not assumed vocal-free. If the vocal model cannot run, the plan labels the fallback and a later run retries the real model instead of caching failure permanently.
 
 ### 3. Choose exit and entry together
 
-`engine.plan_transition(a, b, mode)` pairs an outgoing exit with an incoming entry. It uses the first sustained model-detected phrase in Song 2's first 45 seconds, or a user-supplied verse timestamp. Brief isolated opening vocal tags are skipped; a long ad-lib can still look like a verse, so the timestamp field is the correction mechanism.
+`engine.plan_transition(a, b, mode)` uses the cached measurements to compare possible handoffs. This search works on short arrays of evidence, so comparing extra durations requires no extra model inference or audio renders.
 
 ```mermaid
 flowchart TD
-  S[Adjacent analyzed tracks] --> O[Find outgoing content end or outro drop]
-  O --> G{Would an early exit cut a<br/>later active vocal phrase?}
-  G -->|yes| KEEP[Keep later audio / content end]
-  G -->|no| IN[Find first sustained incoming vocal phrase]
-  KEEP --> IN
-  IN --> SCORE[Place phrase near overlap midpoint; align nearby measured downbeat]
-  SCORE --> LEN[Apply overlap policy]
-  LEN --> OUT[Plan plus human-readable reasons]
+  A[Song 1 ending] --> O[Keep safe exit points]
+  B[Song 2 opening] --> V{Manual verse time?}
+  V -->|Yes| M[Use the supplied time]
+  V -->|No| IN[Compare vocal sections and instrumental gaps]
+  O --> SEARCH[Compare overlap lengths and arrival times]
+  M --> SEARCH
+  IN --> SEARCH
+  SEARCH --> SCORE[Check vocal collisions, energy and beat alignment]
+  SCORE --> OUT[Select the handoff and record the reasons]
 ```
 
 #### Outgoing cue policy
 
 1. Start from the audible/content ending.
-2. Consider an earlier exit only when a sustained final energy decline does not recover into a strong section.
+2. Look for a safe downbeat near the end or a sustained energy decline that never recovers into a strong section.
 3. Never discard more than **12 seconds of measured audible music** after an early exit.
-4. When model evidence covers the region, do not cut an active vocal at the exit or a later sustained phrase.
+4. Require model coverage of the discarded region and reject a cut if the tail still contains singing. Check for quiet syllables attached to the last word.
 5. With a dependable grid, move the overlap start to a nearby downbeat only if the same safety rules still hold.
 
 #### Incoming cue policy
 
-The detector joins vocal gaps of at most 0.75 seconds and requires three seconds of active vocals within a five-second region. It backtracks to quieter opening syllables. A detected verse or a manual timestamp is targeted near the midpoint of the overlap so the new voice participates in the handoff. If the required source cue would be before the file starts, the renderer delays Song 2 instead of cutting its opening vocal; that physical limit may still keep Song 2 quiet at first. It uses a measured downbeat only when that keeps the target within 0.5 seconds. If no phrase is found, the earlier conservative energy/downbeat cue remains and the inspector says so.
+The model estimates **where singing occurs**. The planner then looks for the start of a useful section in the first 45 seconds. It compares vocal activity and median energy over the eight seconds following each candidate onset. It rejects sparse, low-confidence hits that can occur in instrumental passages. It also checks the gaps between sections and backs up to include quieter opening syllables. A manual **Main verse starts at** time takes priority.
 
-Weak BPM, missing downbeats, unusual tempo, or short material selects a safe crossfade. The engine does not claim beat precision it cannot support.
+| Opening of Song 2 | Preferred decision |
+| --- | --- |
+| Instrumental passage, then singing | Use a short stretch of the intro to bring the first line into the overlap |
+| An isolated hook, a break of at least two seconds, then a stronger section | Consider skipping the hook and cueing into the break |
+| Continuous verse with short breaths between lines | Keep the first line and adjust when it arrives |
+| Voice on the first sample | Delay playback if necessary and give the opening syllable a short click-free entrance |
+| No reliable vocal phrase | Look for a usable beat or energy rise, otherwise use a conservative fade |
 
-When the model covers both tracks, AutoMix ranks eligible cue pairs by outgoing vocal activity around the incoming first line, then by vocal overlap across the handoff. It maps the incoming samples with the planned delay and playback rate. The outgoing safety checks and the manual verse timestamp still apply.
+The planner generally targets the chosen voice **45–80% into the overlap**. It accounts for any delay and tempo correction when checking whether the outgoing singer would mask the next line. For example, in a ten-second overlap, a vocal at 14 seconds in the file can arrive six seconds into the handoff by cueing Song 2 at eight seconds at its native tempo.
 
-#### Transition length
+#### Transition length and tempo
 
-AutoMix has a **12 second minimum** whenever both selected source regions contain at least 12 seconds of usable audio. Structural/tempo evidence may choose longer overlaps up to **16 seconds**. Vocal conflict handling cannot shorten AutoMix under that floor; it uses complementary ducking where evidence supports it.
+AutoMix considers **5.5–16 seconds** of overlap. The planner compares the preferred length with alternatives in seconds and multiples of four beats. It rewards aligned starts and safe outro exits. It penalizes simultaneous singing, especially in the first 1.5 seconds of the incoming line. With limited beat evidence the default is eight seconds. Very short sources or little remaining audio in a multi-track queue can force a shorter overlap. The separate 12-second limit on discarded music protects the outgoing recording independently of the overlap length.
 
-For physically short material, the plan uses the longest possible overlap and explicitly explains the exception. Plain crossfade remains a simpler 6 second reference, shortened only when a tiny source makes that impossible.
+The **beatmatched** tier allows tempo correction of up to ±4% with reliable grids. **DJ-assisted** uses measured structure at the original tempo. **Safe crossfade** keeps the original tempo if beats are unreliable or a cue falls off the measured grid. All three tiers can shape tone and bass.
 
 ### 4. Render the handoff
 
-The planner chooses one arrival in the rendered overlap. A sustained vocal opens the incoming filter and gain sooner, with brief outgoing vocal-band attenuation when both singers are active. A measured incoming downbeat can guide the bass exchange if the incoming bass is audible. A sustained energy rise can guide the filter and gain when beat evidence is weak. Other pairs use the conservative fade. The `handoff` field in the plan JSON and the inspector explain the event in seconds from the start of the overlap. This uses existing cached measurements and reuses the current filter and reverb passes.
+The renderer uses one event to shape the entry. A vocal can guide the filter and gain, a measured downbeat can anchor the bass exchange, and a sustained energy rise can guide the fade when the beat is uncertain. The `handoff` field and inspector explain the event in seconds from the start of the overlap.
 
 `engine.render_mix()` processes the queue left-to-right. It tracks source/output offsets so later transitions refer to the right portion of a track that was already introduced in an earlier overlap.
 
@@ -143,46 +156,34 @@ sequenceDiagram
   participant A as Song 1
   participant M as Renderer
   participant B as Song 2
-  Note over A,B: Example: 12 second AutoMix overlap
-  A->>M: Full level at overlap start
-  Note over A,M: Song 1 fades immediately;
-  Note over A,M: low-pass closes 5 kHz to 250 Hz
-  Note over M,B: First quarter: Song 2 gain is zero
-  B->>M: From 25%: Song 2 fades in
-  Note over M,B: Main verse enters near midpoint
-  Note over M,B: Strong incoming low-pass opens; short room fades before vocals
-  Note over M,B: Reverb decay grows from 0.7 to 3.5 seconds
-  M->>B: Stop new sends; reverb fades for 6 seconds over Song 2
-  Note over M,B: Continue original Song 2 with no added effects
+  Note over A,B: Example with a 10 second overlap
+  A->>M: 0 s · Original tone and level
+  Note over A,M: 0 to 2 s · Ease in the filter, warmth and reverb
+  B->>M: 2.5 s · Start fading in if audio is available
+  Note over M,B: Open the low-pass filter and exchange bass
+  B->>M: 6 s · Selected vocal enters
+  Note over A,M: Finish fading out Song 1
+  M->>B: 10 s · Song 2 at full level
+  Note over M,B: 10 to 16 s · Reverb fades away
 ```
 
-```text
-overlap progress       0%       25%       50%       75%       100%
-Song 1 gain            full ────────╲────────────────────────── 0
-Song 1 tone            dry → low-pass closing to 250 Hz
-Song 2 gain             0 ──────╱──────────────────────────── full
-Song 2 tone            silent   650 Hz low-pass → full tone
-Song 2 room            silent   short textured entry → clear before voice
-Song 2 voice           selected sustained phrase near midpoint
-```
+The gain bars show the planned fades. Bass and reverb are separate layers that also affect how loud the mix sounds.
 
-For AutoMix:
-
-- Song 1 uses an equal-power fade from the first overlap sample. Its low-pass closes from 5 kHz to 250 Hz; a 150 ms dry-to-filter ramp avoids a hard timbre jump.
-- Song 2 is silent for the first quarter, then rises more assertively under a 650 Hz low-pass that opens to full tone by the end. Its 20%-wet short room effect is audible during entry and clears before the planned vocal (or by the midpoint when no phrase is known).
-- A separate bass layer below 180 Hz keeps Song 1's kick/bass present while its upper frequencies fade. A smooth, warm saturation gives the existing bass more body during the overlap and returns to its original tone at the boundary. It crosses to Song 2 around the planned bass handoff, after incoming audio is available, usually completing near 65% of the overlap. It uses the recordings' own bass rather than adding a synthesized note or boosting both bass lines together.
-- Unavoidable model-detected vocal collision can apply complementary vocal-band ducking, capped at 6 dB.
+- **Song 1** starts dry. The low-pass filter, bass warmth and reverb ease in along an S-curve over 20% of the overlap, normally bounded to 1.5–3 seconds and always capped at one quarter of the overlap. The filter closes from 5 kHz to 250 Hz. A vocal handoff holds the main gain for the first 15% of the overlap and an energy bridge holds it for 8%.
+- **Song 2** stays silent for at least the first quarter. Its fade waits for usable audio, so padding cannot advance the gain curve. A low-pass filter opens from 650 Hz to full tone as the track rises. A short room effect clears before the planned vocal, or by the midpoint when no voice is known.
+- **Bass** below 180 Hz crosses between the tracks once the incoming audio is available. Gentle saturation adds warmth to the recordings' existing bass and returns to its original tone by the end of the overlap.
+- When both singers compete, AutoMix can lower the vocal band by up to 6 dB. A separate brief reduction of up to 3 dB on the outgoing voice can help the new line stand out.
 - An eligible structural outro may add a 10%-wet, 0.7-second stereo room response earlier in the overlap. Its return is gone before the selected incoming vocals.
-- Whole-track WSOLA is used only for an eligible small tempo adjustment (at most 4%), then ramps back to native tempo after the overlap. An isolated percussion loop can separately be stretched by up to 12%.
+- WSOLA adjusts the incoming intro for an eligible small tempo change, then ramps back to native tempo after the overlap. An isolated percussion loop can separately be stretched by up to 12%.
 - A shared source gain provides the normal output headroom. A stereo-linked peak limiter acts only inside transitions and their tails, keeping output at **−1 dBFS sample peak** without making every later part of the song quieter because of a loud effect.
 
 #### Rhythm, bass, and gradually growing reverb
 
-There is **no added echo or beat-repeat delay** in new renders. A diffuse stereo reverb gradually lengthens its decay (RT60) from **0.7 seconds at the start to 3.5 seconds at the end** of the overlap. This changes how long the room rings, not just its volume. Three dense, filtered stereo impulse responses are blended by weighting the input sends before convolution: early sound excites the short room and later sound excites the longer room, so each reflection finishes naturally. A 65% wet-send gain makes the space noticeable; this is a gain on the added return, not a 65/35 dry/wet replacement. It has a 30 ms pre-delay, not discrete tempo-synced repeats.
+There is **no added echo or beat-repeat delay** in new renders. A diffuse stereo reverb gradually lengthens its decay (RT60) from **0.7 seconds at the start to 3.5 seconds at the end** of the overlap. The renderer blends three filtered stereo impulse responses by weighting the input before convolution. Early sounds excite the short room and later sounds excite the long room, so each reflection finishes naturally. The wet return has a 30 ms pre-delay and is added to the mix at 65% gain.
 
-Sends take their audio **before** track fades, preserving the reverb as Song 1 drops away. Song 2's send still opens from 25% and reaches full strength around 60%, using the same cue and padded vocal timing as its dry signal. An 80 ms entrance and 20 ms send-cutoff ramp prevent clicks. Known incoming vocals smoothly lower only the wet return by 3 dB, preserving vocal clarity without moving or skipping them. Existing short entry-room effects, filters, bass exchange and evidence-gated rhythm loops remain intact.
+The reverb takes its audio **before** the main fades, preserving the room as Song 1 drops away. Song 2's send waits for its entry. Known incoming vocals smoothly lower the wet return by 3 dB to preserve clarity.
 
-When the evidence supports a rhythm blend, the renderer finds a clean measured bar within the final 30 seconds before Song 1's selected exit. UMX-HQ must cover the entire bar without sustained vocal activity, and both source and target bars must have regular measured beats. Harmonic/percussive separation reduces pitched material, and WSOLA fits the short percussion phrase to Song 2's bar within ±12%. It starts on an incoming downbeat, repeats beneath Song 2 at a noticeable level, and fades out during the final quarter. Missing vocal coverage, unreliable beats, insufficient percussion, or a larger tempo mismatch produces an explicit fallback reason. The renderer never invents a beat grid or loops an unverified vocal phrase.
+When the evidence supports a rhythm blend, the renderer finds a clean measured bar within the final 30 seconds before Song 1's selected exit. UMX-HQ must cover the entire bar without sustained vocal activity, and both source and target bars must have regular measured beats. Harmonic/percussive separation reduces pitched material, and WSOLA fits the short percussion phrase to Song 2's bar within ±12%. If the incoming singer would interrupt the first full bar, the engine skips this layer. Otherwise it starts on an incoming downbeat, repeats beneath Song 2 at a noticeable level, and fades out during the final quarter. Missing vocal coverage, unreliable beats, insufficient percussion, or a larger tempo mismatch produces an explicit fallback reason. The renderer never invents a beat grid or loops an unverified vocal phrase.
 
 ```mermaid
 flowchart LR
@@ -191,33 +192,33 @@ flowchart LR
   A --> LOW[Existing kick/bass below 180 Hz]
   B --> LOW
   A --> BAR[Covered vocal-free measured bar]
-  BAR --> P[Extract percussion; fit to Song 2 bar]
+  BAR --> P[Fit percussion to a bar of Song 2]
   T --> MIX[Dry handoff]
   LOW --> MIX
   P --> MIX
-  A --> E[Pre-fade send; diffuse reverb decay 0.7 to 3.5 seconds]
+  A --> E[Diffuse reverb decay from 0.7 to 3.5 seconds]
   B --> E
   P --> E
-  E --> W[Wet layer; gently duck during incoming vocals]
+  E --> W[Lower the wet layer during incoming vocals]
   MIX --> OUT[Final rendered timeline]
   W --> OUT
 ```
 
-At the overlap boundary, fresh sends stop while the room rings over Song 2. A six-second fade brings the reverb return to exactly zero. Effects are added at absolute positions in the final mix, separate from source buffers, so earlier reverb is never fed into a later transition. Short final recordings clamp the tail to the remaining duration. The timeline labels the reverb tail; full and transition WAV exports include it. Previously saved echo mixes are not overwritten, and the inspector continues to identify them as echo rather than mislabeling them as the new reverb. Rebuild a mix to hear the new processing.
+At the overlap boundary, fresh sends stop while the room rings over Song 2. A six-second fade brings the reverb return to exactly zero. The renderer adds each return to the final timeline separately so earlier reverb never feeds into a later transition. Short final recordings clamp the tail to the remaining duration. The timeline labels the tail and both WAV exports include it.
 
 ### AutoMix versus Plain crossfade
 
 | Behavior | AutoMix | Plain crossfade |
 | --- | --- | --- |
 | Cue selection | Structural exit + pair-scored incoming cue | Track endings and beginnings |
-| Length | 12–16 seconds where possible | 6 seconds, shorter for tiny files |
+| Length | 5.5–16 seconds where possible | 6 seconds, shorter for tiny files |
 | Beat alignment / WSOLA | Evidence-gated | Never |
 | Filters and bass handoff | All AutoMix tiers | No |
 | Vocal duck | Model evidence and eligible tiers | No |
-| Reverb | Decay grows 0.7 → 3.5 seconds; six-second fading return; short entry room | No |
+| Reverb | Decay grows 0.7 → 3.5 seconds with a six-second fading return and a short entry room | No |
 | Rhythm loop | Covered clean percussion bar, measured timing, ±12% loop stretch | No |
 
-Plain mode is not a failure path. It is the reference listeners use to decide whether the additional transition logic helped a specific pair.
+Plain mode gives listeners a reference for judging whether the transition improved a specific pairing.
 
 ## Output and mix plan
 
@@ -236,13 +237,16 @@ A transition entry contains values such as:
 ```json
 {
   "tier": "dj-assisted",
+  "strategy": "smooth-blend",
+  "timing_reason": "A sustained outro drop leaves space for a longer blend.",
+  "vocal_selection_reason": "Keep the first sung line. No clear break into a stronger section.",
   "outgoing_start": 208.07,
   "outgoing_end": 220.07,
   "incoming_cue": 11.25,
   "overlap_seconds": 12.0,
   "mix_out_type": "sustained_outro_drop",
   "vocal_evidence": "model",
-  "vocal_duck_db": 2.5,
+  "vocal_duck_db": 0,
   "reverb_wet": 0.1,
   "incoming_reverb_wet": 0.2,
   "vocal_entry": 17.25,
@@ -250,6 +254,13 @@ A transition entry contains values such as:
   "incoming_delay_seconds": 0,
   "incoming_vocal_at": 6.0,
   "incoming_fade_start": 0.25,
+  "effect_ramp_seconds": 2.4,
+  "gain_envelope": {
+    "entry_seconds": 3.0,
+    "arrival_seconds": 6.0,
+    "arrival_progress": 0.69,
+    "outgoing_hold": 0.0
+  },
   "bass_crossover_hz": 180,
   "reverb": {"enabled": true, "wet": 0.65, "decay_start_seconds": 0.7, "decay_end_seconds": 3.5, "tail_seconds": 6},
   "rhythm_loop": {"enabled": false, "reason": "No covered instrumental bar with regular measured beats."},
@@ -260,7 +271,15 @@ A transition entry contains values such as:
 }
 ```
 
-Source cue and exit times refer to the original recording. `timeline_start`, `timeline_end`, and `effects_end` refer to the rendered WAV; overlap-relative entry, bass, and delay values are measured from the handoff's start. `source_resume` and `output_resume` describe the WSOLA-to-native-tempo mapping used for later handoffs. New effect metadata is additive: old saved mixes remain playable, and rebuilding creates a fresh render with the current effects.
+Three clocks describe the same transition.
+
+| Clock | Example fields | How to read them |
+| --- | --- | --- |
+| Source recording | `incoming_cue`, `vocal_entry`, `outgoing_end` | Song 2 plays from 11.25 s in its file, with a vocal at 17.25 s |
+| Rendered WAV | `timeline_start`, `timeline_end`, `effects_end` | The overlap runs from 208.07 to 220.07 s and its tail ends at 226.07 s |
+| Relative to overlap start | `gain_envelope.entry_seconds`, `incoming_vocal_at`, `bass_handoff_seconds` | The incoming fade begins at 3 s and the new line arrives at 6 s |
+
+`incoming_fade_start` and `gain_envelope.outgoing_hold` are fractions of the overlap. `arrival_progress` controls how far the incoming fade has advanced at its intermediate point. The player uses the same curves as the renderer. `source_resume` and `output_resume` track the return to native tempo for later handoffs. Old saved mixes remain playable. Rebuild to hear the current processing.
 
 ## Directory structure
 
@@ -280,6 +299,8 @@ AutoMix-Lab/
 ├── tests/
 │   ├── test_api.py           Validation, jobs, range responses, and persistence
 │   ├── test_engine.py        Planner, DSP, rendering, timeline, and safety tests
+│   ├── test_envelopes.py     Fade timing and effect onset tests
+│   ├── test_inspector.js     Deck gains and inspector compatibility
 │   ├── test_transition_effects.py  Reverb decay growth and rhythm-loop evidence
 │   └── test_vocal_model.py   Vocal-model file and inference contract tests
 ├── data/                     Local runtime state; ignored by Git
@@ -309,14 +330,19 @@ AutoMix-Lab/
 
 ## Develop and verify
 
-Run the test suite in the same Docker image used by the app:
+Run the audio and API tests in the same Docker image used by the app.
 
 ```sh
 docker compose run --rm automix python -m unittest discover -s tests -q
-node --check static/app.js
 ```
 
-Synthetic audio tests verify mechanical behavior that ears alone cannot: cue safety, the 12 second floor, no incoming signal before 25%, filter sweeps, incoming room clearance, vocal collision policy, bass continuity, growing stereo reverb decay, source restoration after the tail, rhythm-loop evidence, clipping protection, and timeline continuity. Listening to real pairs is still required to judge musical quality.
+Check the playback curves and inspector with the Node.js test runner in Docker.
+
+```sh
+docker run --rm -v "${PWD}:/app:ro" -w /app node:22-alpine node --test tests/test_inspector.js
+```
+
+Synthetic tests cover cue safety, adaptive overlap length, delayed audio, filter sweeps, vocal collisions, bass continuity, reverb decay, restoration of the source after the tail, rhythm loops, clipping protection and timeline continuity. Listening to real pairs is still required to judge musical quality.
 
 When improving the transition engine:
 

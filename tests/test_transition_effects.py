@@ -120,9 +120,19 @@ class TransitionEffectsTests(unittest.TestCase):
         for parameters in ({"wet": -.1}, {"wet": 1.1}, {"wet": np.nan},
                            {"decay_start_seconds": 0}, {"decay_start_seconds": 4},
                            {"decay_end_seconds": 7}, {"decay_end_seconds": np.inf},
-                           {"tail_seconds": -1}, {"tail_seconds": 7}, {"tail_seconds": np.nan}):
+                           {"tail_seconds": -1}, {"tail_seconds": 7}, {"tail_seconds": np.nan},
+                           {"ramp_seconds": 0}, {"ramp_seconds": np.inf}):
             with self.subTest(parameters=parameters), self.assertRaises(ValueError):
                 progressive_reverb(send, **parameters)
+
+    def test_reverb_onset_tracks_effect_ramp(self):
+        send = np.zeros((4 * SR, 2), dtype=np.float32)
+        send[round(.15 * SR)] = 1.
+        early = progressive_reverb(send, ramp_seconds=2.)
+        # Same impulse response, scaled by smoothstep(.15 / 2), not already at full send.
+        reference = progressive_reverb(send, ramp_seconds=.15)
+        ratio = np.linalg.norm(early) / np.linalg.norm(reference)
+        self.assertAlmostEqual(ratio, .075 ** 2 * (3 - 2 * .075), places=4)
 
     def test_instrumental_bar_is_aligned_and_stretched_with_exact_clearance(self):
         a, b = evidence(), evidence(pulse=.525)
@@ -139,6 +149,22 @@ class TransitionEffectsTests(unittest.TestCase):
         self.assertGreater(float(np.sqrt(np.mean(output[5 * SR:9 * SR] ** 2))), .005)
         self.assertTrue(np.array_equal(output[-1], [0, 0]))
         self.assertEqual(output.shape, (12 * SR, 2))
+
+    def test_skip_rhythm_layer_when_the_first_line_interrupts_the_bar(self):
+        plan = {"tier": "beatmatched", "overlap_seconds": 8, "outgoing_end": 32,
+                "incoming_cue": 0, "incoming_playback_rate": 1, "incoming_vocal_at": 3.5}
+        output = render_rhythm_loop(percussion(), evidence(), evidence(), plan)
+        self.assertFalse(np.any(output))
+        self.assertIn("full bar", plan["rhythm_loop"]["reason"])
+
+    def test_loop_waits_for_incoming_audio_then_eases_in(self):
+        plan = {"tier": "beatmatched", "overlap_seconds": 12, "outgoing_end": 32,
+                "incoming_cue": 0, "incoming_playback_rate": 1, "incoming_audible_at": 5,
+                "effect_ramp_seconds": 2.}
+        output = render_rhythm_loop(percussion(), evidence(), evidence(), plan)
+        self.assertEqual(plan["rhythm_loop"]["entry_seconds"], 6)
+        self.assertFalse(np.any(output[:6 * SR]))
+        self.assertLess(np.linalg.norm(output[6 * SR:7 * SR]), .35 * np.linalg.norm(output[8 * SR:9 * SR]))
 
     def test_vocal_uncovered_heuristic_and_incompatible_bars_are_rejected(self):
         a, b = evidence(), evidence()
