@@ -509,6 +509,27 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(plan["overlap_seconds"], 8)
         self.assertEqual(plan["incoming_playback_rate"], 1)
 
+    def test_late_cue_uses_available_minimum_before_shortening(self):
+        plan = engine.plan_transition(analysis(bpm=0), analysis(bpm=0), vocal_entry_override=58.5)
+        self.assertEqual(plan["overlap_seconds"], 5.5)
+        self.assertAlmostEqual(plan["incoming_vocal_at"], 4.4)
+
+    def test_trimmed_middle_track_refreshes_clash_and_reasons(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "short.wav"
+            sf.write(path, np.full(8 * engine.SR, .1), engine.SR)
+            tracks = [dict(id=str(i), title=str(i), path=path) for i in range(3)]
+            data = [analysis(8, bpm=0) for _ in tracks]
+            data[0]["vocal"][8:16] = [1.] * 8
+            data[1]["vocal"] = [1.] * 32
+            with patch.object(engine, "analyze", side_effect=data):
+                result = engine.render_mix(tracks, "automix", root / "out", root / "cache")
+            plan = result["transitions"][0]
+            self.assertIn("queue", plan["timing_reason"])
+            self.assertEqual(plan["vocal_overlap"], 0)
+            self.assertEqual(plan["vocal_duck_db"], 0)
+
     def test_late_manual_cue_fits_remaining_audio(self):
         plan = engine.plan_transition(analysis(), analysis(), vocal_entry_override=59.9)
         self.assertAlmostEqual(plan["incoming_cue"] + plan["incoming_vocal_at"], 59.9)

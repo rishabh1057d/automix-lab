@@ -385,6 +385,8 @@ def _choose_window(a, b, vocal, floor, tier, rate, strategy, preferred):
     """Jointly rank time windows at 4 Hz. No audio rendering in this search."""
     grid = tier != "safe-crossfade"
     durations = {preferred}
+    if not grid and vocal is not None and b["duration"] - vocal < .2 * preferred:
+        durations.add(MIN_AUTOMIX_OVERLAP_SECONDS)
     if grid:
         durations.update([5.5, 6., 8., 10., 12., 14., 16.])
         durations.update(round(beats * 60 / a["bpm"], 4) for beats in range(8, 49, 4))
@@ -587,9 +589,13 @@ def _filter_sweep(audio: np.ndarray, cutoffs: list[float], kind: str, progress=N
                 if progress is None else progress * (len(cutoffs) - 1))
     result = np.zeros_like(audio)
     for i, cutoff in enumerate(cutoffs):
-        filtered = signal.sosfilt(signal.butter(4, cutoff, btype=kind, fs=SR, output="sos"), audio, axis=0)
-        weight = np.maximum(0, 1 - np.abs(position - i))[:, None]
-        result += (filtered * weight).astype(np.float32)
+        # Sweeps are monotone. Keep filter history but skip the zero-weight tail.
+        lo, hi = np.searchsorted(position, (i - 1, i + 1))
+        if hi <= lo:
+            continue
+        filtered = signal.sosfilt(signal.butter(4, cutoff, btype=kind, fs=SR, output="sos"), audio[:hi], axis=0)
+        weight = (1 - np.abs(position[lo:hi] - i))[:, None]
+        result[lo:hi] += (filtered[lo:] * weight).astype(np.float32)
     return result
 
 
@@ -880,7 +886,8 @@ def render_mix(tracks: list[dict], mode: str, output_dir: Path, cache_dir: Path,
                 if plan["vocal_entry"] is not None:
                     fraction = plan["incoming_vocal_at"] / plan["overlap_seconds"]
                     plan["incoming_cue"] = max(plan["incoming_cue"], plan["vocal_entry"] - fraction * n / SR)
-                plan["reasons"].append("The remaining audio in this queue limits the overlap.")
+                plan["timing_reason"] = "The remaining audio in this queue limits the overlap."
+                plan["reasons"] = [plan["timing_reason"]]
         incoming_full = decode(Path(tracks[i + 1]["path"]))
         source_peak = max(source_peak, float(np.max(np.abs(incoming_full))))
         # Even a manual timestamp within one sample of EOF must leave audio
@@ -910,9 +917,20 @@ def render_mix(tracks: list[dict], mode: str, output_dir: Path, cache_dir: Path,
         plan["incoming_audible_at"] = plan["incoming_delay_seconds"] + max(
             0.0, analyses[i + 1]["audible_start"] - plan["incoming_cue"]) / plan["incoming_playback_rate"]
         transition_start = timeline + start / SR
+        shortened = n < round(plan["overlap_seconds"] * SR)
         plan.update(index=i, outgoing_title=tracks[i]["title"], incoming_title=tracks[i + 1]["title"],
                     timeline_start=transition_start, timeline_end=transition_start + n / SR,
                     overlap_seconds=n / SR, **mapping)
+        if mode == "automix" and shortened:
+            a, b = analyses[i:i + 2]
+            window = (a, b, plan["outgoing_start"], plan["incoming_cue"], n / SR,
+                      plan["incoming_playback_rate"], plan["incoming_delay_seconds"])
+            plan["vocal_overlap"] = _clash(*window)
+            plan["vocal_duck_db"] = 0.
+            if _model_pair_covered(*window):
+                plan["vocal_evidence"] = "model"
+            elif plan["vocal_evidence"] == "model":
+                plan["vocal_evidence"] = "unavailable"
         if mode == "automix":
             plan["effect_ramp_seconds"] = _effect_ramp(n / SR)
             plan["handoff"] = _handoff(analyses[i], analyses[i + 1], plan)
