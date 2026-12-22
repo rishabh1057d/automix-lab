@@ -22,12 +22,116 @@ def analysis(duration=60, bpm=120, confidence=.9, cue=0):
 
 
 class EngineTests(unittest.TestCase):
+    def test_vocal_pair_ranking_depends_on_outgoing_partner(self):
+        a, b = analysis(), analysis()
+        b["vocal"][24:52] = [1.] * 28
+        clean = engine.plan_transition(a, b)
+        a["vocal"][52 * 4:] = [1.] * 32
+        dense = engine.plan_transition(a, b)
+        self.assertEqual(clean["strategy"], "smooth-blend")
+        self.assertEqual(dense["strategy"], "vocal-handoff")
+        self.assertLess(dense["overlap_seconds"], clean["overlap_seconds"])
+        self.assertGreater(dense["incoming_vocal_at"] / dense["overlap_seconds"],
+                           clean["incoming_vocal_at"] / clean["overlap_seconds"])
+        self.assertEqual(dense["outgoing_end"], a["content_end"])
+
+    def test_pair_coverage_uses_the_padded_and_retimed_incoming_window(self):
+        a, b = analysis(), analysis()
+        b["vocal_windows"] = [[20, 30]]
+        self.assertTrue(engine._model_pair_covered(a, b, 40, 20, 12, 1.02, delay=4))
+        self.assertFalse(engine._model_pair_covered(a, b, 40, 20, 12, 1.02))
+
+    def test_ranking_cannot_trade_a_short_final_word_for_less_overlap(self):
+        a, b = analysis(), analysis()
+        b["vocal"][24:52] = [1.] * 28
+        a["vocal"][217:219] = [1.] * 2  # 54.25 and 54.50 seconds.
+        self.assertFalse(engine._safe_outro_exit(a, 54))
+        self.assertGreaterEqual(engine.plan_transition(a, b)["outgoing_end"], 54.75)
+
+        a["vocal"][217:219] = [0.] * 2
+        a["vocal_windows"] = [[0, 59]]
+        self.assertEqual(engine.plan_transition(a, b)["outgoing_end"], 60)
+
+    def test_short_vocal_does_not_enable_a_new_partially_covered_exit(self):
+        a, b = analysis(105), analysis(105)
+        a.update(content_end=100, downbeats=[72, 88], vocal_windows=[[75, 105]])
+        a["energy"][84 * 4:] = [0.] * ((105 - 84) * 4)
+        a["energy"][399] = .1
+        a["vocal"][374:376] = [1.] * 2
+        b.update(downbeats=[0])
+        b["vocal"][22:24] = [1.] * 2
+        self.assertFalse(engine._safe_outro_exit(a, 84))
+        self.assertEqual(engine.plan_transition(a, b)["outgoing_end"], 100)
+
+    def test_partial_coverage_does_not_unlock_legacy_overlap_shortening(self):
+        a, b = analysis(106, bpm=60), analysis(106, bpm=60)
+        a.update(downbeats=[90], vocal_windows=[[94, 106]], mix_out_candidates=[{
+            "time": 95, "type": "sustained_outro_drop"}])
+        b.update(downbeats=[0])
+        for frame in (49, 50, 51, 57):
+            a["vocal"][90 * 4 + frame] = b["vocal"][frame] = 1.
+        self.assertFalse(engine._safe_outro_exit(a, 102))
+        plan = engine.plan_transition(a, b)
+        self.assertEqual(plan["outgoing_end"], 106)
+
+    def test_handoff_uses_vocal_beat_energy_or_fallback_evidence(self):
+        a, b = analysis(), analysis()
+        plan = dict(overlap_seconds=12, incoming_cue=0, incoming_playback_rate=1,
+                    incoming_delay_seconds=0, incoming_audible_at=0, incoming_vocal_at=6.5,
+                    outgoing_start=40)
+        a["vocal"][46 * 4:48 * 4] = [1.] * 8
+        b["vocal"][6 * 4:8 * 4] = [1.] * 8
+        voice = engine._handoff(a, b, plan)
+        self.assertEqual((voice["event"], voice["at_seconds"], voice["bass_anchor_seconds"]), ("vocal", 6.5, 6))
+        self.assertEqual(voice["outgoing_vocal_duck_db"], 3)
+        padded = dict(plan, incoming_audible_at=6.5, incoming_delay_seconds=6.5)
+        self.assertEqual(engine._handoff(a, b, padded)["event"], "vocal")
+        b["vocal_source"] = "DSP heuristic fallback"
+        self.assertEqual(engine._handoff(a, b, plan)["outgoing_vocal_duck_db"], 0)
+        plan["incoming_vocal_at"] = None
+        self.assertEqual(engine._handoff(a, b, plan)["event"], "beat")
+        b["beats"] = []
+        b["energy"][24:] = [.3] * (len(b["energy"]) - 24)
+        self.assertEqual(engine._handoff(a, b, plan)["event"], "energy")
+        self.assertEqual(engine._handoff(a, b, dict(plan, incoming_vocal_at=3.1))["event"], "fade")
+        self.assertEqual(engine._handoff(a, b, dict(plan, overlap_seconds=2))["event"], "fade")
+
+    def test_adaptive_entry_opens_the_midband_at_vocal_without_moving_entry(self):
+        times = np.arange(6 * engine.SR) / engine.SR
+        incoming = (.1 * np.sin(2 * np.pi * 2800 * times)).astype(np.float32)
+        incoming = np.repeat(incoming[:, None], 2, axis=1)
+        plan = dict(tier="safe-crossfade", overlap_seconds=6)
+        baseline = engine.blend_audio(np.zeros_like(incoming), incoming, plan)
+        adapted = engine.blend_audio(np.zeros_like(incoming), incoming, dict(plan, handoff={
+            "event": "vocal", "at_seconds": 3, "entry_progress_at_arrival": .8}))
+        self.assertFalse(np.any(adapted[:round(1.5 * engine.SR)]))
+        around_vocal = slice(round(2.95 * engine.SR), round(3.05 * engine.SR))
+        self.assertGreater(np.linalg.norm(adapted[around_vocal]), 1.5 * np.linalg.norm(baseline[around_vocal]))
+        np.testing.assert_allclose(adapted[-1], incoming[-1], atol=1e-7)
+
+    def test_weak_bass_does_not_claim_a_beat_led_handoff(self):
+        silent = np.zeros((4 * engine.SR, 2), dtype=np.float32)
+        plan = dict(tier="dj-assisted", overlap_seconds=4, bass_crossover_hz=180,
+                    bass_handoff_seconds=2.2, handoff={"event": "beat", "at_seconds": 2,
+                                                       "bass_anchor_seconds": 2})
+        engine.blend_audio(silent, silent, plan)
+        self.assertEqual(plan["handoff"]["event"], "fade")
+        self.assertAlmostEqual(plan["bass_handoff_start_seconds"], 1.8)
+
+    def test_reverb_duck_can_start_before_the_incoming_line(self):
+        plan = dict(reverb={"vocal_duck_db": 3}, incoming_delay_seconds=0, incoming_cue=0,
+                    overlap_seconds=6, source_resume=0, handoff={"event": "vocal", "at_seconds": 3})
+        envelope = engine._reverb_vocal_gain(analysis(), plan, 6 * engine.SR)
+        self.assertAlmostEqual(float(envelope[2 * engine.SR]), 1)
+        self.assertLess(float(envelope[round(2.9 * engine.SR)]), .8)
+        self.assertGreater(float(envelope[-1]), .99)
+
     def test_policy_tempo_cap_octaves_and_short_tracks(self):
         for bpm, expected in [(120, "beatmatched"), (60, "beatmatched"), (115, "dj-assisted")]:
             plan = engine.plan_transition(analysis(), analysis(bpm=bpm))
             self.assertEqual(plan["tier"], expected)
             self.assertLessEqual(abs(plan["incoming_playback_rate"] - 1), .04)
-            self.assertGreaterEqual(plan["overlap_seconds"], 12)
+            self.assertGreaterEqual(plan["overlap_seconds"], 5.5)
             self.assertLessEqual(plan["overlap_seconds"], 16)
             self.assertEqual(plan["incoming_reverb_wet"], .2)
             self.assertLessEqual(plan["bass_handoff_seconds"], plan["overlap_seconds"] * .75)
@@ -134,9 +238,10 @@ class EngineTests(unittest.TestCase):
         a["vocal"] = [1.] * len(a["vocal"])
         b["vocal"][0:8] = [1.] * 8
         clean = engine.plan_transition(a, b)
-        self.assertGreaterEqual(clean["incoming_cue"], 2)
-        self.assertEqual(clean["vocal_overlap"], 0)
-        self.assertEqual(clean["vocal_duck_db"], 0)
+        # A short sung line without a stronger follow-up must be preserved.
+        self.assertEqual(clean["incoming_cue"], 0)
+        self.assertEqual(clean["vocal_entry"], 0)
+        self.assertGreater(clean["incoming_vocal_at"], .5 * clean["overlap_seconds"])
 
         a, b = analysis(bpm=60), analysis(bpm=60)
         a["vocal"] = b["vocal"] = [1.] * len(a["vocal"])
@@ -152,21 +257,21 @@ class EngineTests(unittest.TestCase):
         a.update(content_end=104.8, downbeats=[100], vocal=[1.] * 480)
         b.update(downbeats=[0], vocal=[0.] * 16 + [1.] * 4 + [0.] * 460)
         shortened = engine.plan_transition(a, b)
-        self.assertAlmostEqual(shortened["outgoing_start"], 92.8)
-        self.assertEqual(shortened["overlap_seconds"], 12)
+        self.assertAlmostEqual(shortened["outgoing_end"], 104.8)
+        self.assertTrue(5.5 <= shortened["overlap_seconds"] <= 8)
 
         a, b = analysis(120, bpm=60), analysis(120, bpm=60)
         a.update(content_end=120, downbeats=[100], vocal=[1.] * 480)
         b.update(downbeats=[0], vocal=[0.] * 16 + [1.] * 464)
         bounded = engine.plan_transition(a, b)
-        self.assertEqual((bounded["outgoing_start"], bounded["outgoing_end"]), (108, 120))
-        self.assertEqual(bounded["overlap_seconds"], 12)
+        self.assertEqual(bounded["outgoing_end"], 120)
+        self.assertTrue(5.5 <= bounded["overlap_seconds"] <= 8)
         self.assertEqual(bounded["tier"], "safe-crossfade")
         self.assertEqual(bounded["vocal_duck_db"], 0)
 
         too_short = engine.plan_transition(analysis(5), analysis(5))
         self.assertEqual(too_short["overlap_seconds"], 5)
-        self.assertIn("shorter than twelve seconds", " ".join(too_short["reasons"]))
+        self.assertIn("shorter than 5.5 seconds", " ".join(too_short["reasons"]))
 
     def test_unmeasured_vocals_are_unknown_and_safe_tier_never_claims_duck(self):
         a, b = analysis(120), analysis(120, cue=40)
@@ -317,7 +422,7 @@ class EngineTests(unittest.TestCase):
             with patch.object(engine, "analyze", side_effect=[a, b]):
                 result = engine.render_mix(tracks, "automix", root / "wet", root / "cache")
             with patch.object(engine, "analyze", side_effect=[a, b]), \
-                    patch.object(engine, "_reverb_send", side_effect=lambda samples, wet, clear_at:
+                    patch.object(engine, "_reverb_send", side_effect=lambda samples, wet, clear_at, *args:
                                  np.zeros((len(samples) + len(engine._reverb_ir()) - 1, 2), np.float32)):
                 engine.render_mix(tracks, "automix", root / "dry", root / "cache")
             wet, _ = sf.read(root / "wet" / "mix.wav", dtype="float32")
@@ -340,11 +445,102 @@ class EngineTests(unittest.TestCase):
         immediate["vocal"][:20] = [1.] * 20
         padded = engine.plan_transition(a, immediate)
         self.assertGreater(padded["incoming_delay_seconds"], 0)
-        self.assertAlmostEqual(padded["incoming_vocal_at"], padded["overlap_seconds"] * .5, delta=.5)
+        self.assertTrue(.45 <= padded["incoming_vocal_at"] / padded["overlap_seconds"] <= .80001)
         manual = engine.plan_transition(a, b, vocal_entry_override=50)
         self.assertEqual((manual["vocal_entry"], manual["vocal_entry_source"]), (50, "manual"))
         b["vocal_source"] = "DSP heuristic fallback"
         self.assertEqual(engine.plan_transition(a, b)["vocal_entry_source"], "fallback")
+
+    def test_skip_only_isolated_hook_before_stronger_section(self):
+        a, b = analysis(), analysis()
+        b["vocal"][:28] = [.9] * 28
+        b["vocal"][44:92] = [.8] * 48
+        self.assertEqual(engine.plan_transition(a, b)["vocal_entry"], 0)
+        b["energy"][44:92] = [.3] * 48
+        plan = engine.plan_transition(a, b)
+        self.assertEqual(plan["vocal_entry"], 11)
+        self.assertGreaterEqual(plan["incoming_cue"], 7)
+        self.assertIn("isolated", plan["vocal_selection_reason"])
+        self.assertEqual(engine.plan_transition(a, b, vocal_entry_override=0)["vocal_entry"], 0)
+        # A one-second breath inside a verse is not a break.
+        b["vocal"][32:44] = [.7] * 12
+        self.assertEqual(engine.plan_transition(a, b)["vocal_entry"], 0)
+
+    def test_sparse_weak_instrumental_hits_do_not_trigger_a_vocal_entry(self):
+        a, b = analysis(), analysis()
+        b["vocal"][120:125] = [.42] * 5
+        b["vocal"][129:131] = [.38] * 2
+        self.assertIsNone(engine.plan_transition(a, b)["vocal_entry"])
+        b["vocal"][121:124] = [.8] * 3
+        self.assertEqual(engine.plan_transition(a, b)["vocal_entry"], 30)
+
+    def test_local_pulse_can_override_a_misleading_global_tempo(self):
+        a, b = analysis(bpm=120), analysis(bpm=120)
+        b["beats"] = np.arange(0, 60, .4).tolist()
+        b["vocal"][48:80] = [.85] * 32
+        self.assertEqual(engine.plan_transition(a, b)["strategy"], "energy-bridge")
+
+    def test_manual_cue_at_last_sample_leaves_room_for_next_song(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "test.wav"
+            sf.write(path, np.full(2 * engine.SR, .1), engine.SR)
+            tracks = [dict(id=str(i), title=str(i), path=path) for i in range(3)]
+            tracks[1]["vocal_entry_override"] = 2 - .1 / engine.SR
+            data = [analysis(2, bpm=0, confidence=0) for _ in tracks]
+            with patch.object(engine, "analyze", side_effect=data):
+                result = engine.render_mix(tracks, "automix", root / "out", root / "cache")
+            a, b = result["transitions"]
+            self.assertGreaterEqual(b["timeline_start"], a["timeline_end"])
+            self.assertGreater(b["overlap_seconds"], 0)
+            self.assertLessEqual(b["outgoing_end"], 2)
+
+    def test_strategies_are_independent_of_the_tempo_correction_tier(self):
+        a, b = analysis(), analysis()
+        b["vocal"][40:80] = [.8] * 40
+        b["energy"][40:80] = [.3] * 40
+        plan = engine.plan_transition(a, b)
+        self.assertEqual(plan["strategy"], "energy-bridge")
+        self.assertTrue(8 <= plan["overlap_seconds"] <= 14)
+        self.assertTrue(1.5 <= plan["effect_ramp_seconds"] <= 3)
+        self.assertTrue(plan["timing_reason"])
+        a["beat_confidence"] = b["beat_confidence"] = 0
+        plan = engine.plan_transition(a, b)
+        self.assertEqual(plan["overlap_seconds"], 8)
+        self.assertEqual(plan["incoming_playback_rate"], 1)
+
+    def test_late_cue_uses_available_minimum_before_shortening(self):
+        plan = engine.plan_transition(analysis(bpm=0), analysis(bpm=0), vocal_entry_override=58.5)
+        self.assertEqual(plan["overlap_seconds"], 5.5)
+        self.assertAlmostEqual(plan["incoming_vocal_at"], 4.4)
+
+    def test_trimmed_middle_track_refreshes_clash_and_reasons(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "short.wav"
+            sf.write(path, np.full(8 * engine.SR, .1), engine.SR)
+            tracks = [dict(id=str(i), title=str(i), path=path) for i in range(3)]
+            data = [analysis(8, bpm=0) for _ in tracks]
+            data[0]["vocal"][8:16] = [1.] * 8
+            data[1]["vocal"] = [1.] * 32
+            with patch.object(engine, "analyze", side_effect=data):
+                result = engine.render_mix(tracks, "automix", root / "out", root / "cache")
+            plan = result["transitions"][0]
+            self.assertIn("queue", plan["timing_reason"])
+            self.assertEqual(plan["vocal_overlap"], 0)
+            self.assertEqual(plan["vocal_duck_db"], 0)
+
+    def test_late_manual_cue_fits_remaining_audio(self):
+        plan = engine.plan_transition(analysis(), analysis(), vocal_entry_override=59.9)
+        self.assertAlmostEqual(plan["incoming_cue"] + plan["incoming_vocal_at"], 59.9)
+        self.assertLessEqual(plan["incoming_cue"] + plan["overlap_seconds"], 60)
+        self.assertLess(plan["incoming_vocal_at"], plan["overlap_seconds"])
+
+    def test_quiet_release_of_final_syllable_is_protected(self):
+        a = analysis()
+        a["vocal"][218:222] = [.85, .67, .3, .2]
+        self.assertFalse(engine._safe_outro_exit(a, 55))
+        self.assertTrue(engine._safe_outro_exit(a, 55.5))
 
     def test_decode_silence_boundaries_and_cache(self):
         with tempfile.TemporaryDirectory() as folder:

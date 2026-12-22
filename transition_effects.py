@@ -10,6 +10,12 @@ from scipy.ndimage import median_filter
 SR = 44100
 
 
+def smoothstep(x: np.ndarray) -> np.ndarray:
+    """Monotonic S curve with a flat slope at both ends."""
+    u = np.clip(x, 0, 1)
+    return u * u * (3 - 2 * u)
+
+
 def limit_effect_peak(audio: np.ndarray, ceiling: float) -> tuple[np.ndarray, float]:
     """Limit only this effect window with linked stereo gain and a short release."""
     audio = np.asarray(audio, dtype=np.float32)
@@ -66,21 +72,23 @@ def _reverb_ir(decay_seconds: float) -> np.ndarray:
 
 
 def progressive_reverb(send: np.ndarray, wet: float = .65, decay_start_seconds: float = .7,
-                       decay_end_seconds: float = 3.5, tail_seconds: float = 6.0) -> np.ndarray:
+                       decay_end_seconds: float = 3.5, tail_seconds: float = 6.0,
+                       ramp_seconds: float = 1.5) -> np.ndarray:
     """Return a diffuse wet bed whose newly arriving sound gradually rings longer."""
     send = np.asarray(send, dtype=np.float32)
-    parameters = [wet, decay_start_seconds, decay_end_seconds, tail_seconds]
+    parameters = [wet, decay_start_seconds, decay_end_seconds, tail_seconds, ramp_seconds]
     if (send.ndim != 2 or send.shape[1] != 2 or not np.isfinite(send).all()
             or not np.isfinite(parameters).all() or not 0 <= wet <= 1
-            or not .1 <= decay_start_seconds <= decay_end_seconds <= 6 or not 0 <= tail_seconds <= 6):
+            or not .1 <= decay_start_seconds <= decay_end_seconds <= 6 or not 0 <= tail_seconds <= 6
+            or ramp_seconds <= 0):
         raise ValueError("Reverb needs finite stereo audio, wet 0–1, increasing decay 0.1–6s and tail 0–6s.")
     n, tail = len(send), round(tail_seconds * SR)
     output = np.zeros((n + tail, 2), dtype=np.float32)
     if not n or not wet or not np.any(send):
         return output
     source = .5 * send + .5 * send.mean(axis=1, keepdims=True)
-    ramp, cutoff = min(n, round(.08 * SR)), min(n, round(.02 * SR))
-    source[:ramp] *= np.linspace(0, 1, ramp, dtype=np.float32)[:, None]
+    ramp, cutoff = min(n, max(1, round(ramp_seconds * SR))), min(n, round(.02 * SR))
+    source[:ramp] *= smoothstep(np.linspace(0, 1, ramp, dtype=np.float32))[:, None]
     source[-cutoff:] *= np.linspace(1, 0, cutoff, dtype=np.float32)[:, None]
     progress = np.linspace(0, 2, n, dtype=np.float32)
     for index, decay in enumerate(np.linspace(decay_start_seconds, decay_end_seconds, 3)):
@@ -142,7 +150,7 @@ def render_rhythm_loop(source_audio: np.ndarray, a: dict, b: dict, plan: dict) -
         return output
     cue, rate = plan["incoming_cue"], plan["incoming_playback_rate"]
     delay = plan.get("incoming_delay_seconds", 0)
-    earliest = max(plan.get("incoming_fade_start", .25) * seconds, delay)
+    earliest = max(plan.get("incoming_fade_start", .25) * seconds, delay, plan.get("incoming_audible_at", 0))
     incoming = sorted(set(b.get("downbeats", [])))
     candidates = [(lo, hi, delay + (lo - cue) / rate)
                   for lo, hi in zip(incoming, incoming[1:])
@@ -153,6 +161,10 @@ def render_rhythm_loop(source_audio: np.ndarray, a: dict, b: dict, plan: dict) -
         return output
     target_start, target_end, entry = candidates[0]
     target_bar = (target_end - target_start) / rate
+    vocal_at = plan.get("incoming_vocal_at")
+    if vocal_at is not None and entry + target_bar > vocal_at + 1 / SR:
+        details["reason"] = "No full bar of space before the incoming vocal."
+        return output
     selected = None
     for lo, hi in reversed(bars):
         mappings = [(abs((hi - lo) / (target_bar * multiple) - 1), multiple)
@@ -194,8 +206,8 @@ def render_rhythm_loop(source_audio: np.ndarray, a: dict, b: dict, plan: dict) -
     gain = min(10 ** (6 / 20), reference * 10 ** (-6 / 20) / (float(np.sqrt(np.mean(loop ** 2))) + 1e-12))
     start = min(len(output), max(0, round(entry * SR)))
     output[start:] = np.tile(loop, (int(np.ceil((len(output) - start) / len(loop))), 1))[:len(output) - start] * gain
-    ramp = min(round(.08 * SR), len(output) - start)
-    output[start:start + ramp] *= np.linspace(0, 1, ramp, dtype=np.float32)[:, None]
+    ramp = min(round(plan.get("effect_ramp_seconds", 1.5) * SR), (len(output) - start) // 2)
+    output[start:start + ramp] *= smoothstep(np.linspace(0, 1, ramp, dtype=np.float32))[:, None]
     fade_start = max(start, round(.75 * len(output)))
     output[fade_start:] *= (np.cos(np.linspace(0, np.pi / 2, len(output) - fade_start)) ** 2).astype(np.float32)[:, None]
     if len(output):

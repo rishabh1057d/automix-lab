@@ -256,12 +256,50 @@ function drawWave(canvas, waveform, color, options = {}) {
   if (options.marker !== undefined) { ctx.fillStyle = "#e6f9b9"; ctx.fillRect(options.marker * width, 1, 1, height - 2); }
 }
 
+// The bars show each deck's main gain, before the separate bass and room layers.
+function smoothStep(x) {
+  const u = Math.max(0, Math.min(1, x));
+  return u * u * (3 - 2 * u);
+}
+
+function deckGains(transition, position) {
+  const elapsed = position - transition.timeline_start;
+  const duration = transition.overlap_seconds;
+  if (elapsed <= 0) return [1, 0];
+  if (elapsed >= duration) return [0, 1];
+  const progress = elapsed / duration;
+  const envelope = transition.gain_envelope;
+  let outgoing = progress;
+  let incoming = 0;
+  if (envelope) {
+    const { entry_seconds: start, arrival_seconds: arrival, arrival_progress: level, outgoing_hold: hold } = envelope;
+    outgoing = smoothStep((progress - hold) / (1 - hold));
+    if (elapsed > start) {
+      incoming = elapsed < arrival
+        ? level * smoothStep((elapsed - start) / (arrival - start))
+        : level + (1 - level) * smoothStep((elapsed - arrival) / (duration - arrival));
+    }
+  } else {
+    // Plain crossfades and previously saved AutoMix plans.
+    const start = transition.incoming_fade_start ?? 0;
+    incoming = Math.max(0, (progress - start) / (1 - start));
+    const handoff = transition.handoff;
+    if (handoff?.entry_progress_at_arrival != null) {
+      const arrival = (handoff.at_seconds / duration - start) / (1 - start);
+      const level = Math.max(arrival, handoff.entry_progress_at_arrival);
+      if (arrival > 0 && arrival < 1) {
+        incoming = incoming < arrival ? level * incoming / arrival : level + (1 - level) * (incoming - arrival) / (1 - arrival);
+      }
+    }
+  }
+  return [Math.cos(outgoing * Math.PI / 2), Math.sin(incoming * Math.PI / 2) ** (transition.tier === "plain-crossfade" ? 1 : .8)];
+}
+
 function getTrackAt(position) {
   let index = 0;
   for (const transition of active()?.transitions || []) {
-    const progress = (position - transition.timeline_start) / transition.overlap_seconds;
-    const fadeStart = transition.incoming_fade_start ?? 0;
-    if (Math.sin(Math.max(0, Math.min(1, (progress - fadeStart) / (1 - fadeStart))) * Math.PI / 2) >= Math.cos(Math.max(0, Math.min(1, progress)) * Math.PI / 2)) index++;
+    const [outgoing, incoming] = deckGains(transition, position);
+    if (incoming >= outgoing) index++;
   }
   return index;
 }
@@ -281,28 +319,48 @@ function renderInspector() {
   if (!transition) return;
   $("out-title").textContent = transition.outgoing_title || active().tracks[state.transition]?.title;
   $("in-title").textContent = transition.incoming_title || active().tracks[state.transition + 1]?.title;
-  $("tier").textContent = String(transition.tier || "crossfade").replace(/[_-]/g, " ").toUpperCase();
+  const tier = String(transition.tier || "crossfade").replace(/[_-]/g, " ");
+  const plain = transition.tier === "plain-crossfade";
+  const strategy = !plain && transition.strategy?.replaceAll("-", " ");
+  $("tier").textContent = (strategy || tier).toUpperCase();
   $("cue-value").textContent = `${Number(transition.incoming_cue).toFixed(1)}s`;
   $("overlap-value").textContent = `${Number(transition.overlap_seconds).toFixed(1)}s`;
   const rate = ((Number(transition.incoming_playback_rate) || 1) - 1) * 100;
   $("tempo-value").textContent = `${rate > 0 ? "+" : ""}${rate.toFixed(1)}%`;
-  const reasons = Array.isArray(transition.reasons) ? transition.reasons : [transition.reasons].filter(Boolean);
-  $("transition-explanation").textContent = reasons.join(" ") || (state.mode === "plain" ? "A simple equal-power fade lets you compare this queue with the beat-aware AutoMix version." : `The incoming track starts at ${Number(transition.incoming_cue).toFixed(1)} seconds and blends in over ${Number(transition.overlap_seconds).toFixed(1)} seconds.`);
+  if (plain) {
+    $("transition-explanation").textContent = "The first track fades out at its end while the next plays from the beginning. Both use equal-power fades.";
+    $("inspector-detail").textContent = "Original tempo · No added effects";
+    drawAll();
+    return;
+  }
+  const summary = [transition.timing_reason, transition.vocal_selection_reason].filter(Boolean);
+  const reasons = summary.length ? summary : [transition.reasons].flat().filter(Boolean);
+  const handoff = transition.handoff;
+  if (handoff?.reason) reasons.push(handoff.at_seconds == null ? handoff.reason : `${handoff.reason} The arrival is ${Number(handoff.at_seconds).toFixed(1)}s into the handoff.`);
+  if (transition.effect_ramp_seconds > 0) reasons.push(`Effects ease in over ${transition.effect_ramp_seconds.toFixed(1)}s.`);
+  $("transition-explanation").textContent = reasons.join(" ") || `The incoming track starts at ${Number(transition.incoming_cue).toFixed(1)} seconds and blends in over ${Number(transition.overlap_seconds).toFixed(1)} seconds.`;
   const confidence = Math.round((Number(transition.confidence) || 0) * 100);
   const vocal = Math.round((Number(transition.vocal_overlap) || 0) * 100);
   const bassApplied = Number(transition.bass_crossover_hz) > 0 || /beatmatched|dj.assisted/i.test(transition.tier);
   const vocalEvidence = transition.vocal_evidence === "model" ? "UMX-HQ model" : transition.vocal_evidence || "unavailable";
   const duck = Number(transition.vocal_duck_db) || 0;
+  const leadDuck = Number(handoff?.outgoing_vocal_duck_db) || 0;
   const skipped = transition.discarded_music_seconds == null ? "" : ` · ${Number(transition.discarded_music_seconds).toFixed(1)}s audible music skipped`;
   const exit = transition.mix_out_type === "full_track_end" ? "Plain fade at file end" : `${transition.mix_out_type === "sustained_outro_drop" ? "Outro" : "End-region"} exit at ${Number(transition.outgoing_end).toFixed(1)}s${skipped}`;
   const reverb = transition.reverb?.enabled ? `Growing reverb decay ${Number(transition.reverb.decay_start_seconds).toFixed(1)} → ${Number(transition.reverb.decay_end_seconds).toFixed(1)}s · ${Number(transition.reverb.tail_seconds).toFixed(1)}s tail · no echo` : [Number(transition.reverb_wet) ? `Outgoing room ${Math.round(Number(transition.reverb_wet) * 100)}% · ${Number(transition.reverb_tail_seconds).toFixed(1)}s tail` : "", Number(transition.incoming_reverb_wet) ? `Incoming room ${Math.round(Number(transition.incoming_reverb_wet) * 100)}%` : ""].filter(Boolean).join(" · ") || "No added reverb";
-  const entry = transition.vocal_entry == null ? "No sustained vocal entry found" : `Main verse ${Number(transition.vocal_entry).toFixed(1)}s (${transition.vocal_entry_source}) · heard ${Number(transition.incoming_vocal_at).toFixed(1)}s into handoff`;
+  const entry = transition.vocal_entry == null ? "No vocal cue" : `Vocal cue ${Number(transition.vocal_entry).toFixed(1)}s (${transition.vocal_entry_source}) · heard ${Number(transition.incoming_vocal_at).toFixed(1)}s into handoff`;
   const echo = transition.echo;
   const loop = transition.rhythm_loop;
   const echoTiming = echo?.outgoing_timing === "measured" && echo?.incoming_timing === "measured" ? "on beat" : echo?.outgoing_timing === "measured" || echo?.incoming_timing === "measured" ? "with beat and fixed timing" : "with fixed timing";
   const effects = [echo?.enabled ? `${echo.profile === "pronounced" ? "Pronounced echo" : "Echo"} ${echoTiming} · ${Number(echo.tail_seconds).toFixed(1)}s tail` : "", loop ? loop.enabled ? "Song 1 rhythm blended into Song 2" : `Rhythm blend skipped: ${loop.reason || "no suitable phrase found"}` : ""].filter(Boolean).join(" · ");
   const bass = bassApplied && transition.bass_handoff_start_seconds != null && transition.bass_handoff_end_seconds != null ? `${Number(transition.bass_handoff_start_seconds).toFixed(1)}–${Number(transition.bass_handoff_end_seconds).toFixed(1)}s into fade` : bassApplied && transition.bass_handoff_seconds != null ? `${Number(transition.bass_handoff_seconds).toFixed(1)}s into fade` : "not applied";
-  $("inspector-detail").textContent = `${entry} · ${exit} · ${reverb}${effects ? ` · ${effects}` : ""} · Confidence ${confidence}% · Vocal overlap ${vocal}% (${vocalEvidence}) · Vocal duck ${duck ? `${duck.toFixed(1)} dB` : "not needed"} · Bass handoff ${bass}`;
+  const timing = transition.gain_envelope ? `Incoming fade starts ${transition.gain_envelope.entry_seconds.toFixed(1)}s into handoff` : "";
+  $("inspector-detail").textContent = [
+    strategy && tier.toUpperCase(), timing, entry, exit, reverb, effects,
+    `Beat confidence ${confidence}%`, `Vocal overlap ${vocal}% (${vocalEvidence})`,
+    duck && `Vocal duck ${duck.toFixed(1)} dB`, leadDuck && `Outgoing voice reduced by ${leadDuck.toFixed(1)} dB at entry`,
+    `Bass handoff ${bass}`
+  ].filter(Boolean).join(" · ");
   drawAll();
 }
 
@@ -313,10 +371,9 @@ function updatePlayback() {
   $("seek").value = position;
   $("playhead").style.left = `${result ? Math.min(100, position / result.duration * 100) : 0}%`;
   const transition = result?.transitions[state.transition];
-  const progress = transition ? Math.max(0, Math.min(1, (position - transition.timeline_start) / transition.overlap_seconds)) : 0;
-  $("out-gain").style.width = `${Math.cos(progress * Math.PI / 2) * 100}%`;
-  const fadeStart = transition?.incoming_fade_start ?? 0;
-  $("in-gain").style.width = `${Math.sin(Math.max(0, (progress - fadeStart) / (1 - fadeStart)) * Math.PI / 2) ** (transition?.tier === "plain-crossfade" ? 1 : .8) * 100}%`;
+  const [outgoing, incoming] = transition ? deckGains(transition, position) : [1, 0];
+  $("out-gain").style.width = `${outgoing * 100}%`;
+  $("in-gain").style.width = `${incoming * 100}%`;
   if (!audio.paused) requestAnimationFrame(updatePlayback);
 }
 
